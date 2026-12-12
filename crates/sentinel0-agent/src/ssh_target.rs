@@ -173,9 +173,11 @@ fn prepare_request(request: &Request) -> Result<PreparedRequest, String> {
         0..0,
         [
             "timeout".into(),
-            "--signal=KILL".into(),
-            "--kill-after=1".into(),
-            format!("{}s", request.timeout_seconds),
+            "-s".into(),
+            "KILL".into(),
+            "-k".into(),
+            "1".into(),
+            request.timeout_seconds.to_string(),
         ],
     );
 
@@ -517,14 +519,38 @@ mod tests {
         let argv = prepared.argv;
         let input = prepared.stdin;
         assert!(input.is_none());
+        assert_eq!(&argv[..6], &["timeout", "-s", "KILL", "-k", "1", "30"]);
         assert_eq!(
-            &argv[..4],
-            &["timeout", "--signal=KILL", "--kill-after=1", "30s"]
-        );
-        assert_eq!(
-            &argv[4..],
+            &argv[6..],
             &["printf", "%s", "$(touch /tmp/nope); ' quoted"]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn timeout_invocation_is_accepted_by_remote_implementations() -> TestResult {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": 5,
+            "kind": "argv",
+            "argv": ["sh", "-c", "exit 7"],
+            "timeout_seconds": 5
+        }))
+        .test_value()?;
+        let prepared = prepare_request(&request).test_value()?;
+        let status = std::process::Command::new("timeout")
+            .args(&prepared.argv[1..])
+            .status()
+            .test_value()?;
+        assert_eq!(status.code(), Some(7));
+        match std::process::Command::new("busybox")
+            .args(&prepared.argv)
+            .status()
+        {
+            Ok(status) => assert_eq!(status.code(), Some(7)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
@@ -540,7 +566,7 @@ mod tests {
         let prepared = prepare_request(&request).test_value()?;
         let argv = prepared.argv;
         let input = prepared.stdin;
-        assert_eq!(&argv[4..7], &["bash", "-s", "--"]);
+        assert_eq!(&argv[6..9], &["bash", "-s", "--"]);
         assert_eq!(input.as_deref(), Some(b"printf '%s\\n' hello".as_slice()));
         Ok(())
     }
