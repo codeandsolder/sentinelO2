@@ -20,7 +20,7 @@ jobs:
     name: Hub strict merge gate
     needs: [strict-rust]
     if: ${{ always() }}
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@34fe4fa7a8b2c073242d9fa795369485f8647b1e # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # ci-release
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
