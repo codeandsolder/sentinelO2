@@ -156,12 +156,11 @@ pub(super) fn parse_numstat(raw: &[u8]) -> (u64, u64, u64) {
         let Some((added, removed)) = counts else {
             continue;
         };
-        if path.is_empty() {
-            if records.next().is_none_or(<[u8]>::is_empty)
-                || records.next().is_none_or(<[u8]>::is_empty)
-            {
-                break;
-            }
+        if path.is_empty()
+            && (records.next().is_none_or(<[u8]>::is_empty)
+                || records.next().is_none_or(<[u8]>::is_empty))
+        {
+            break;
         }
         files = files.saturating_add(1);
         insertions = insertions.saturating_add(added);
@@ -176,14 +175,15 @@ mod tests {
 
     #[test]
     fn numstat_aggregates_text_binary_and_renames_without_counting_pathnames() {
-        let raw = b"2\t1\tplain.txt\0-\t-\tbinary\03\t4\t\099\t88\told\0new\tname\01\t2\tlast\0";
+        let raw =
+            b"2\t1\tplain.txt\0-\t-\tbinary\x003\t4\t\x0099\t88\told\0new\tname\x001\t2\tlast\0";
         assert_eq!(parse_numstat(raw), (4, 6, 7));
     }
 
     #[test]
     fn numstat_ignores_invalid_and_incomplete_records() {
         assert_eq!(
-            parse_numstat(b"bad\t3\tx\01\t2\ty\03\t4\t\0old\0"),
+            parse_numstat(b"bad\t3\tx\x001\t2\ty\x003\t4\t\0old\0"),
             (1, 1, 2)
         );
     }
