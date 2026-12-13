@@ -12,6 +12,7 @@ pub struct Allowlist {
     strict: bool,
 }
 impl Allowlist {
+    #[must_use]
     pub fn new(commands: Vec<String>, strict: bool) -> Self {
         Self {
             commands: commands
@@ -35,6 +36,9 @@ impl CommandPolicy for Allowlist {
     }
     fn allowed_commands(&self) -> Option<&[String]> {
         Some(&self.commands)
+    }
+    fn strict_shell_checks(&self) -> bool {
+        self.strict
     }
     fn allows_any(&self) -> bool {
         !self.commands.is_empty()
@@ -86,9 +90,14 @@ impl CommandPolicy for Allowlist {
             } else {
                 "command segment"
             };
+            let word = offending.split_whitespace().next().unwrap_or(&offending);
+            let hint = format!(
+                "If {word:?} is a plain command and is safe and routine, review its entry under allowed_commands. The optional textual filter is not a sandbox."
+            );
             return Err(Rejection::new(format!(
                 "{prefix} {offending:?} is not covered by allowed_commands."
             ))
+            .configuration_hint(hint)
             .detail("command", command)
             .detail("offending_segment", offending));
         }
@@ -246,7 +255,7 @@ fn filter_unsafe(name: &str, arguments: &[String], has_unsafe_redirection: bool)
 }
 
 #[must_use = "the result identifies a disallowed control character, if present"]
-pub fn control_character(command: &str) -> Option<char> {
+fn control_character(command: &str) -> Option<char> {
     command
         .chars()
         .find(|ch| ((*ch as u32) < 32 && *ch != '\t') || *ch as u32 == 127)

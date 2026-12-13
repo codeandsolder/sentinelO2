@@ -553,7 +553,7 @@ fn configured_command_policy(
     entries: Option<Vec<String>>,
 ) -> Result<Option<Arc<dyn CommandPolicy>>, PolicyError> {
     let explicit = mode.map(|value| value.trim().to_ascii_lowercase());
-    let mode = explicit.as_deref().unwrap_or_else(|| {
+    let mode = explicit.as_deref().unwrap_or({
         if strict {
             "strict"
         } else if enforce == Some(false) {
@@ -706,12 +706,14 @@ impl Policy {
         Ok(policy)
     }
 
+    #[must_use]
     pub fn exec_mode(&self) -> &str {
         self.command_policy
             .as_ref()
             .map_or("unrestricted", |policy| policy.name())
     }
 
+    #[must_use]
     pub fn allowed_commands(&self) -> &[String] {
         self.command_policy
             .as_ref()
@@ -719,14 +721,18 @@ impl Policy {
             .unwrap_or_default()
     }
 
+    #[must_use]
     pub fn exec_enforce_allowlist(&self) -> bool {
         self.command_policy
             .as_ref()
             .is_some_and(|policy| policy.allowed_commands().is_some())
     }
 
+    #[must_use]
     pub fn exec_strict(&self) -> bool {
-        self.exec_mode() == "strict"
+        self.command_policy
+            .as_ref()
+            .is_some_and(|policy| policy.strict_shell_checks())
     }
 
     #[must_use = "the result determines whether the requested service action is permitted"]

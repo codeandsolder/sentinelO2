@@ -51,16 +51,19 @@ pub struct Analysis {
 }
 
 impl CommandInfo {
+    #[must_use]
     pub const fn has_assignment(&self) -> bool {
         self.assignment_kind.any()
     }
 }
 
 impl Analysis {
+    #[must_use]
     pub fn commands(&self) -> &[CommandInfo] {
         &self.commands
     }
 
+    #[must_use]
     pub fn invocations(&self) -> impl Iterator<Item = (&str, &[String])> {
         self.commands
             .iter()
@@ -627,6 +630,10 @@ fn walk_program(
     Ok(())
 }
 
+/// Analyze supported literal shell structures without executing them.
+///
+/// # Errors
+/// Returns an error for unsupported or malformed shell syntax.
 pub fn analyze(command: &str) -> Result<Analysis, UnparseableCommand> {
     let mut analysis = Analysis::default();
     scan_nested_source(command, &mut analysis, 0)?;

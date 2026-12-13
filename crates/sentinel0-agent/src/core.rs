@@ -764,15 +764,6 @@ impl CoreDispatcher {
         )
     }
 
-    fn allow_command_guidance(&self, offending: &str) -> String {
-        let word = offending.split_whitespace().next().unwrap_or(offending);
-        format!(
-            "If {word:?} is a plain command and is safe and routine, add it under allowed_commands with the operator's approval: (1) {}; (2) add a line for {word:?}; (3) {}; (4) confirm with capabilities that {word:?} is present. The optional textual filter is not a sandbox; review its configuration and scope.",
-            self.config_edit_step(),
-            Self::reload_agent_step()
-        )
-    }
-
     fn enrich_policy_error(&self, mut error: HandlerError) -> HandlerError {
         if matches!(
             error.code.as_str(),
@@ -990,13 +981,8 @@ impl CoreDispatcher {
                     message: rejection.message,
                     details: rejection.details,
                 };
-                if policy.allowed_commands().is_some()
-                    && let Some(offending) = error
-                        .details
-                        .get("offending_segment")
-                        .and_then(Value::as_str)
-                {
-                    let suggestion = self.allow_command_guidance(offending);
+                if let Some(hint) = rejection.configuration_hint {
+                    let suggestion = format!("{hint} {}", self.policy_change_guidance());
                     error.message.push(' ');
                     error.message.push_str(&suggestion);
                     error
