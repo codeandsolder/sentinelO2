@@ -135,13 +135,12 @@ Reference surfaces:
 - Upstream 0.23.54/0.23.55 total-budget cleanup fixes were reviewed. SentinelO² does not wrap git/project-snapshot subprocesses in a second outer cancellation budget: each child receives the authoritative bounded timeout directly from the central runner, which reports `left_running` and cleanup errors itself. The Python double-timeout propagation bug therefore has no corresponding Rust path.
 - Applicable Linux/cross-platform behavior through upstream 0.23.35 is
   matched. This includes host-valid config-edit guidance; `exec_mode`
-  (`allowlist` by default, `strict`, `unrestricted`); whole-word command
+  (`allowlist`, `strict`, `unrestricted`); whole-word command
   matching and full chain authorization; strict shell grammar/substitution/
   redirection hardening; Git option-injection checks; upload destination
   reauthorization and reserved staging protection; atomic cross-filesystem
   upload finalization; Python validation without `__pycache__`; a 60 s
-  reconnect-delay cap; UTF-8 BOM handling; deny-by-default startup fallback
-  for malformed config while `--check-config` stays strict; and help/
+  reconnect-delay cap; UTF-8 BOM handling; strict rejection of malformed config at startup and in `--check-config`; and help/
   capabilities reporting the effective exec policy.
 - Upstream 0.23.20 was reviewed as Windows-only WDAC handling for an unsigned
   Python console-script launcher that the Rust agent does not have. Upstream
@@ -211,18 +210,13 @@ Reference surfaces:
   execution without requiring a separately installed runtime package. Remote
   calls accept `env=` without placing environment values in the SSH command
   line, and `cwd` understands `~`/`~/...` relative to the SSH login user.
-- `exec_mode` is the authoritative command policy: `allowlist` is the default,
-  `strict` adds shell-safety restrictions, and `unrestricted` disables the
-  command allowlist. `allowed_commands` uses whole-word matching (plus explicit
-  path-prefix entries) and chained commands are checked segment by segment. Unlike
-  the affected upstream parser, `allowlist`/`strict` fail closed on assignment
-  words, `for`/`select`, stateful/meta shell builtins, and `printf -v`, so a prior
-  shell-state mutation cannot redirect a later allowlisted command; use
-  `script_run` for workflows that require mutable shell state. Legacy
-  `exec_strict` remains accepted. The older SentinelO²-only
-  `exec.enforce_allowlist` key is also migration-compatible when `exec_mode` is
-  absent (`true` -> `allowlist`, `false` -> `unrestricted`). `script_run`
-  remains independent of this list, matching its historical contract.
+- Command admission filtering is intentionally optional, unlike upstream.
+  The default build omits the `sentinel0-command-allowlist` dependency, and
+  an empty configuration selects no filter. Opt-in builds support the
+  existing `allowlist` and `strict` modes. Explicitly configured filters
+  unavailable in the binary fail configuration loading. Custom Rust
+  integrations may inject a `CommandPolicy`; the filter is not an OS
+  sandbox and does not mediate `script_run` or subprocesses.
 - `exec` and `script_run` capture child output with bounded head/tail buffers,
   report exact stdout/stderr byte counts when truncated, and kill process
   groups on timeout. Upstream 0.23.14 partial-output semantics are matched:

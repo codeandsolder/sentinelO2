@@ -174,29 +174,6 @@ impl Tooling {
         Ok(std::borrow::Cow::Owned(result))
     }
 
-    // Only the leading no-prompt flag is transparent to the allowlist. Other
-    // options (including -u, -g, -A, and command arguments) remain significant.
-    pub(crate) fn without_unattended_flag<'a>(
-        &self,
-        command: &'a str,
-    ) -> std::borrow::Cow<'a, str> {
-        let Some((program, rest)) = command.split_once(char::is_whitespace) else {
-            return command.into();
-        };
-        let Ok(Some(flag)) = self.unattended_flag(program) else {
-            return command.into();
-        };
-        let rest = rest.trim_start();
-        let (first, remaining) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if first != flag && !(flag == "-n" && first == "--non-interactive") {
-            return command.into();
-        }
-        if remaining.is_empty() {
-            return program.into();
-        }
-        format!("{program} {}", remaining.trim_start()).into()
-    }
-
     pub(crate) fn shell_python_violation(
         &self,
         command: &str,
@@ -303,6 +280,29 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(feature = "command-allowlist")]
+impl sentinel0_command_allowlist::CommandNormalizer for Tooling {
+    // Only the leading no-prompt flag is transparent to the allowlist. Other
+    // options (including -u, -g, -A, and command arguments) remain significant.
+    fn normalize<'a>(&self, command: &'a str) -> std::borrow::Cow<'a, str> {
+        let Some((program, rest)) = command.split_once(char::is_whitespace) else {
+            return command.into();
+        };
+        let Ok(Some(flag)) = self.unattended_flag(program) else {
+            return command.into();
+        };
+        let rest = rest.trim_start();
+        let (first, remaining) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if first != flag && !(flag == "-n" && first == "--non-interactive") {
+            return command.into();
+        }
+        if remaining.is_empty() {
+            return program.into();
+        }
+        format!("{program} {}", remaining.trim_start()).into()
+    }
 }
 
 #[cfg(test)]

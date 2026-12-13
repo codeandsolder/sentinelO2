@@ -6,10 +6,15 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+command-allowlist = ["dep:sentinel0-command-allowlist"]
+
 [dependencies]
 atomic-write-file.workspace = true
 base64.workspace = true
-brush-parser.workspace = true
+sentinel0-command-policy = { path = "../sentinel0-command-policy", features = ["shell-analysis"] }
+sentinel0-command-allowlist = { path = "../sentinel0-command-allowlist", optional = true }
 clap.workspace = true
 time.workspace = true
 flate2.workspace = true

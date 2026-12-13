@@ -1,4 +1,3 @@
-use crate::policy::Policy;
 use brush_parser::{
     ParserOptions,
     ast::{
@@ -10,86 +9,6 @@ use brush_parser::{
     word::{self, Parameter, ParameterExpr, WordPiece, WordPieceWithSource},
 };
 
-const READ_ONLY_FILTERS: &[&str] = &[
-    "head",
-    "tail",
-    "sort",
-    "uniq",
-    "wc",
-    "cut",
-    "tr",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "cat",
-    "rev",
-    "tac",
-    "nl",
-    "fold",
-    "paste",
-    "join",
-    "comm",
-    "column",
-    "base64",
-    "md5sum",
-    "sha256sum",
-    "echo",
-    "printf",
-    "true",
-    "false",
-    "seq",
-    "basename",
-    "dirname",
-    "realpath",
-    "readlink",
-    "date",
-];
-const SAFE_BUILTINS: &[&str] = &[
-    "test", "[", "[[", "true", "false", ":", "break", "continue", "exit", "return", "wait",
-];
-// These mutate the parent shell or execute/resolve another command. A textual
-// command-name allowlist cannot stay meaningful once they can alter the state
-// used to interpret the rest of the same `bash -lc` program.
-const STATEFUL_OR_META_BUILTINS: &[&str] = &[
-    ".",
-    "alias",
-    "bg",
-    "builtin",
-    "cd",
-    "command",
-    "declare",
-    "dirs",
-    "disown",
-    "enable",
-    "eval",
-    "exec",
-    "export",
-    "fc",
-    "fg",
-    "getopts",
-    "hash",
-    "history",
-    "let",
-    "local",
-    "mapfile",
-    "popd",
-    "pushd",
-    "read",
-    "readarray",
-    "readonly",
-    "set",
-    "shift",
-    "shopt",
-    "source",
-    "suspend",
-    "trap",
-    "typeset",
-    "ulimit",
-    "umask",
-    "unalias",
-    "unset",
-];
 const MAX_NESTING: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,25 +33,37 @@ impl AssignmentKind {
 }
 
 #[derive(Debug)]
-struct CommandInfo {
-    rendered: String,
-    program: String,
-    arguments: Vec<String>,
-    filter_position: bool,
+pub struct CommandInfo {
+    pub rendered: String,
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub filter_position: bool,
     assignment_kind: AssignmentKind,
-    has_unsafe_redirection: bool,
+    pub has_unsafe_redirection: bool,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Analysis {
+pub struct Analysis {
     commands: Vec<CommandInfo>,
-    pub(crate) substitution: Option<&'static str>,
-    pub(crate) file_redirection: Option<String>,
+    pub substitution: Option<&'static str>,
+    pub file_redirection: Option<String>,
     seen_top_level_command: bool,
 }
 
+impl CommandInfo {
+    #[must_use = "the result identifies assignment-bearing commands"]
+    pub const fn has_assignment(&self) -> bool {
+        self.assignment_kind.any()
+    }
+}
+
 impl Analysis {
-    pub(crate) fn invocations(&self) -> impl Iterator<Item = (&str, &[String])> {
+    #[must_use = "the returned commands describe the parsed shell source"]
+    pub fn commands(&self) -> &[CommandInfo] {
+        &self.commands
+    }
+
+    pub fn invocations(&self) -> impl Iterator<Item = (&str, &[String])> {
         self.commands
             .iter()
             .filter(|command| !command.program.is_empty())
@@ -499,76 +430,6 @@ fn assignment_kind(simple: &SimpleCommand) -> AssignmentKind {
     }
 }
 
-fn option_takes_value(name: &str, option: &str) -> bool {
-    match name {
-        "head" | "tail" => matches!(option, "-n" | "-c"),
-        "cut" => matches!(option, "-d" | "-f" | "-b" | "-c"),
-        "sort" => matches!(option, "-k" | "-t" | "-S" | "-T"),
-        "grep" => matches!(option, "-e" | "-f" | "-m" | "-A" | "-B" | "-C"),
-        "egrep" | "fgrep" => matches!(option, "-e" | "-f"),
-        "rg" => matches!(option, "-e" | "-f" | "-m"),
-        "fold" => option == "-w",
-        "paste" => option == "-d",
-        "join" => matches!(option, "-t" | "-1" | "-2"),
-        _ => false,
-    }
-}
-
-fn file_option(name: &str, option: &str) -> bool {
-    match name {
-        "grep" | "egrep" | "fgrep" => matches!(option, "-f" | "--file"),
-        "rg" => matches!(
-            option,
-            "-f" | "--file" | "--pre" | "--pre-glob" | "--hostname-bin"
-        ),
-        "wc" | "sort" => option == "--files0-from",
-        "date" => matches!(option, "-f" | "--file"),
-        _ => false,
-    }
-}
-
-fn filter_unsafe(name: &str, arguments: &[String], has_unsafe_redirection: bool) -> bool {
-    if has_unsafe_redirection {
-        return true;
-    }
-    if arguments.iter().any(|token| {
-        let head = token.split('=').next().unwrap_or(token);
-        file_option(name, head)
-            || (name == "sort" && matches!(head, "-o" | "--output" | "--compress-program" | "-S"))
-    }) {
-        return true;
-    }
-    if matches!(
-        name,
-        "tr" | "echo" | "printf" | "true" | "false" | "seq" | "date"
-    ) {
-        return false;
-    }
-    let mut operands = Vec::new();
-    let mut expecting_value = false;
-    for token in arguments {
-        if expecting_value {
-            expecting_value = false;
-            continue;
-        }
-        if token == "--" {
-            continue;
-        }
-        if token.starts_with('-') && token != "-" {
-            let head = token.split('=').next().unwrap_or(token);
-            if !token.contains('=') && option_takes_value(name, head) {
-                expecting_value = true;
-            }
-            continue;
-        }
-        operands.push(token.as_str());
-    }
-    if matches!(name, "grep" | "egrep" | "fgrep" | "rg") && !operands.is_empty() {
-        operands.remove(0);
-    }
-    !operands.is_empty()
-}
-
 fn push_before_nested(analysis: &mut Analysis, nested_start: usize, command: CommandInfo) {
     let nested = analysis.commands.split_off(nested_start);
     analysis.commands.push(command);
@@ -768,7 +629,11 @@ fn walk_program(
     Ok(())
 }
 
-pub(crate) fn analyze(command: &str) -> Result<Analysis, UnparseableCommand> {
+/// Analyze supported literal shell structures without executing them.
+///
+/// # Errors
+/// Returns an error for unsupported or malformed shell syntax.
+pub fn analyze(command: &str) -> Result<Analysis, UnparseableCommand> {
     let mut analysis = Analysis::default();
     scan_nested_source(command, &mut analysis, 0)?;
     Ok(analysis)
@@ -798,13 +663,6 @@ fn has_substitution(command: &str) -> Option<&'static str> {
         .and_then(|analysis| analysis.substitution)
 }
 
-#[must_use = "the result identifies a disallowed control character, if present"]
-pub fn control_character(command: &str) -> Option<char> {
-    command
-        .chars()
-        .find(|ch| ((*ch as u32) < 32 && *ch != '\t') || *ch as u32 == 127)
-}
-
 #[must_use = "the result identifies redirection syntax that requires policy evaluation"]
 #[cfg(test)]
 fn file_redirection(command: &str) -> Option<String> {
@@ -813,87 +671,9 @@ fn file_redirection(command: &str) -> Option<String> {
         .and_then(|analysis| analysis.file_redirection)
 }
 
-pub(crate) fn first_unauthorised(
-    policy: &Policy,
-    analysis: &Analysis,
-    chain: bool,
-) -> Option<String> {
-    for command in &analysis.commands {
-        // Assignments can affect command resolution directly (PATH), alter what an
-        // otherwise allowlisted executable loads (LD_PRELOAD, PYTHONPATH, ...), or
-        // persist for later segments. A variable blacklist would always be partial.
-        if command.assignment_kind.any() {
-            return Some(command.rendered.clone());
-        }
-        let name = command.program.as_str();
-        if STATEFUL_OR_META_BUILTINS.contains(&name) {
-            return Some(command.rendered.clone());
-        }
-        // Bash printf is normally harmless, but `printf -v NAME ...` writes a
-        // shell variable and can therefore mutate PATH or another runtime hook.
-        if name == "printf"
-            && command
-                .arguments
-                .first()
-                .is_some_and(|arg| arg.starts_with("-v"))
-        {
-            return Some(command.rendered.clone());
-        }
-        if policy.is_command_allowed(&command.rendered) {
-            continue;
-        }
-        if chain && SAFE_BUILTINS.contains(&name) {
-            if command.has_unsafe_redirection {
-                return Some(command.rendered.clone());
-            }
-            continue;
-        }
-        if command.filter_position && READ_ONLY_FILTERS.contains(&name) {
-            if filter_unsafe(name, &command.arguments, command.has_unsafe_redirection) {
-                return Some(command.rendered.clone());
-            }
-            continue;
-        }
-        return Some(command.rendered.clone());
-    }
-    None
-}
-
-/// Returns the first command segment not authorised by policy.
-///
-/// # Errors
-/// Returns [`UnparseableCommand`] when shell structure cannot be checked safely.
-#[cfg(test)]
-fn unauthorised_chain(
-    policy: &Policy,
-    command: &str,
-) -> Result<Option<String>, UnparseableCommand> {
-    analyze(command).map(|analysis| first_unauthorised(policy, &analysis, true))
-}
-
-/// Returns the first command segment not authorised by strict policy.
-///
-/// # Errors
-/// Returns [`UnparseableCommand`] when shell structure cannot be checked safely.
-#[cfg(test)]
-fn unauthorised_segment(
-    policy: &Policy,
-    command: &str,
-) -> Result<Option<String>, UnparseableCommand> {
-    analyze(command).map(|analysis| first_unauthorised(policy, &analysis, false))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn policy(commands: &[&str]) -> Policy {
-        Policy {
-            allowed_commands: commands.iter().map(|value| (*value).to_owned()).collect(),
-            ..Policy::default()
-        }
-    }
-
     #[test]
     fn quoted_separators_are_data_not_structure() {
         assert_eq!(
@@ -927,281 +707,5 @@ mod tests {
         assert!(file_redirection("printf x 2>&1").is_none());
         assert!(file_redirection("printf x >/dev/null").is_none());
         assert!(file_redirection("cat <<EOF\nx\nEOF").is_none());
-    }
-
-    #[test]
-    fn nested_substitution_does_not_make_first_top_level_filter_free() {
-        let policy = policy(&["printf"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "cat \"$(printf x)\""),
-            Ok(Some("cat \"$(printf x)\"".into()))
-        );
-    }
-
-    #[test]
-    fn parent_command_is_reported_before_nested_substitution() {
-        let empty = policy(&[]);
-        assert_eq!(
-            unauthorised_chain(&empty, "curl \"$(id)\""),
-            Ok(Some("curl \"$(id)\"".into()))
-        );
-        let outer_allowed = policy(&["curl"]);
-        assert_eq!(
-            unauthorised_chain(&outer_allowed, "curl \"$(id)\""),
-            Ok(Some("id".into()))
-        );
-    }
-
-    #[test]
-    fn process_substitution_respects_nesting_limit() {
-        let policy = policy(&["cat"]);
-        let mut command = "cat".to_owned();
-        for _ in 0..=MAX_NESTING {
-            command = format!("cat <({command})");
-        }
-        assert!(unauthorised_chain(&policy, &command).is_err());
-    }
-
-    #[test]
-    fn filters_cannot_open_paths_or_use_write_options() {
-        let policy = policy(&["make"]);
-        assert_eq!(unauthorised_segment(&policy, "make | cat"), Ok(None));
-        assert_eq!(
-            unauthorised_segment(&policy, "make | cat /etc/shadow"),
-            Ok(Some("cat /etc/shadow".into()))
-        );
-        assert_eq!(
-            unauthorised_segment(&policy, "make | sort -o /tmp/x"),
-            Ok(Some("sort -o /tmp/x".into()))
-        );
-    }
-
-    #[test]
-    fn redirect_only_and_malformed_commands_fail_closed() {
-        let empty = policy(&[]);
-        assert_eq!(
-            unauthorised_chain(&empty, "> /tmp/owned"),
-            Ok(Some("> /tmp/owned".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&empty, "FOO=bar"),
-            Ok(Some("FOO=bar".into()))
-        );
-        assert!(unauthorised_chain(&empty, "echo '").is_err());
-        assert!(unauthorised_segment(&empty, "echo '").is_err());
-    }
-
-    #[test]
-    fn extended_test_is_safe_builtin_only_for_allowlist_chains() {
-        let empty = policy(&[]);
-        assert_eq!(unauthorised_chain(&empty, "[[ x == x ]]"), Ok(None));
-        assert!(matches!(
-            unauthorised_segment(&empty, "[[ x == x ]]"),
-            Ok(Some(_))
-        ));
-    }
-
-    #[test]
-    fn extended_test_preserves_nested_command_and_redirect_policy() {
-        let empty = policy(&[]);
-        assert_eq!(
-            unauthorised_chain(&empty, "[[ x == x ]] > /dev/null"),
-            Ok(None)
-        );
-        assert!(matches!(
-            unauthorised_chain(&empty, "[[ x == x ]] > result.txt"),
-            Ok(Some(_))
-        ));
-        assert_eq!(
-            unauthorised_chain(&empty, r#"[[ "$(id)" == x ]]"#),
-            Ok(Some("id".into()))
-        );
-    }
-
-    #[test]
-    fn chain_check_handles_grammar_and_substitutions() {
-        let policy = policy(&["make", "ls", "printf"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "cd /tmp && make | head"),
-            Ok(Some("cd /tmp".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "make; curl bad"),
-            Ok(Some("curl bad".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "printf '%s' \"$(id)\""),
-            Ok(Some("id".into()))
-        );
-        assert!(unauthorised_chain(&policy, "for x in 1 2; do printf '%s' \"$x\"; done").is_err());
-        assert!(unauthorised_chain(&policy, "case x in x) ls;; *) curl bad;; esac").is_err());
-    }
-
-    #[test]
-    fn shell_state_cannot_redirect_an_allowlisted_command() {
-        let policy = policy(&["ls"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "PATH=/tmp/attacker:$PATH; ls"),
-            Ok(Some("PATH=/tmp/attacker:$PATH".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "LD_PRELOAD=/tmp/evil.so ls"),
-            Ok(Some("LD_PRELOAD=/tmp/evil.so ls".into()))
-        );
-        assert!(unauthorised_chain(&policy, "for PATH in /tmp/attacker; do ls; done").is_err());
-    }
-
-    #[test]
-    fn assignment_shaped_arguments_are_not_shell_assignments() {
-        let policy = policy(&["ssh", "echo", "make", "export"]);
-        for command in [
-            "ssh -o BatchMode=yes acer true",
-            "ssh -o 'BatchMode=yes' acer true",
-            "echo key=value",
-            "make target CC=clang",
-            "make | grep key=value",
-            "echo PATH=/tmp/example",
-            "echo key= key==value key+=suffix key='with spaces'",
-            "echo 'key'=value k\\ey=value",
-            "echo key='a;b|c&d'",
-            "echo key=~ key=\"$HOME\"",
-            "echo '$(id)' key='$(id)'",
-            "echo value=1; echo value=2",
-            "echo x=y >/dev/null",
-        ] {
-            assert_eq!(unauthorised_chain(&policy, command), Ok(None), "{command}");
-            assert_eq!(
-                unauthorised_segment(&policy, command),
-                Ok(None),
-                "{command}"
-            );
-        }
-        for command in [
-            "PATH=/tmp/example ssh acer true",
-            "PATH=/tmp/example",
-            "export PATH=/tmp/example",
-            "PATH= /usr/bin/true",
-            "PATH+=:/tmp/example echo value",
-            "array[0]=value echo value",
-            "array=(one two) echo value",
-            "echo key=$(id)",
-            "echo key=\"$(id)\"",
-            "echo key=`id`",
-            "make | cat key=value",
-            "make | grep key=value other=value",
-        ] {
-            assert!(
-                matches!(unauthorised_chain(&policy, command), Ok(Some(_))),
-                "{command}"
-            );
-            assert!(
-                matches!(unauthorised_segment(&policy, command), Ok(Some(_))),
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn parent_shell_mutators_are_refused_even_when_named_in_the_allowlist() {
-        let policy = policy(&["ls", "cd", "read", "export", "command", "eval"]);
-        for command in [
-            "cd /tmp; ls",
-            "read PATH; ls",
-            "export PATH=/tmp/attacker; ls",
-            "command ls",
-            "eval ls",
-        ] {
-            assert!(
-                matches!(unauthorised_chain(&policy, command), Ok(Some(_))),
-                "unexpectedly allowed {command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn printf_cannot_write_shell_state_but_normal_printf_still_works() {
-        let policy = policy(&["ls", "printf"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "printf -v PATH /tmp/attacker; ls"),
-            Ok(Some("printf -v PATH /tmp/attacker".into()))
-        );
-        assert_eq!(unauthorised_chain(&policy, "printf '%s' ok"), Ok(None));
-        assert!(unauthorised_chain(&policy, ": ${PATH:=/tmp/attacker}; ls").is_err());
-        assert!(unauthorised_chain(&policy, r#": "$((PATH=123))"; ls"#).is_err());
-    }
-
-    #[test]
-    fn historically_unsupported_bash_constructs_still_fail_closed() {
-        let policy = policy(&["echo", "true"]);
-        for command in [
-            "f() { echo ok; }",
-            "((1 + 2))",
-            "for ((i=0; i<2; i++)); do echo ok; done",
-            "case x in x) echo ok;; esac",
-            "coproc echo ok",
-        ] {
-            assert!(
-                unauthorised_chain(&policy, command).is_err(),
-                "unexpectedly accepted {command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn chain_check_understands_heredocs_and_arithmetic() {
-        let policy = policy(&["cat", "printf"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "cat <<EOF\nplain data\nEOF"),
-            Ok(None)
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "cat <<'EOF'\n$(id)\nEOF"),
-            Ok(None)
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "cat <<EOF\n'$(id)'\nEOF"),
-            Ok(Some("id".into()))
-        );
-        assert!(
-            unauthorised_chain(&policy, "printf '%s' \"$((1 | 2))\"").is_err(),
-            "checked exec rejects arithmetic expansion because it can mutate shell state"
-        );
-        assert!(
-            unauthorised_chain(&policy, "printf '%s' \"$((1 + $(id)))\"").is_err(),
-            "arithmetic expansion is rejected before nested shell evaluation"
-        );
-        assert!(unauthorised_chain(&policy, "cat <<EOF\nmissing terminator").is_err());
-    }
-
-    #[test]
-    fn concessions_cannot_read_relative_files_or_hide_file_inputs_in_options() {
-        let policy = policy(&["make"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "make | cat secret.txt"),
-            Ok(Some("cat secret.txt".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "make | grep -f patterns needle"),
-            Ok(Some("grep -f patterns needle".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "make | rg --file=patterns needle"),
-            Ok(Some("rg --file=patterns needle".into()))
-        );
-        assert_eq!(unauthorised_chain(&policy, "make | cat"), Ok(None));
-        assert_eq!(unauthorised_chain(&policy, "make | printf done"), Ok(None));
-    }
-
-    #[test]
-    fn concession_segments_cannot_redirect_to_files() {
-        let policy = policy(&["make"]);
-        assert_eq!(
-            unauthorised_chain(&policy, "make && cd . > result.txt"),
-            Ok(Some("cd . > result.txt".into()))
-        );
-        assert_eq!(
-            unauthorised_chain(&policy, "make | printf done > result.txt"),
-            Ok(Some("printf done > result.txt".into()))
-        );
     }
 }

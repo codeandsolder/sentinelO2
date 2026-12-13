@@ -1,3 +1,4 @@
+use crate::CommandPolicy;
 use crate::tooling::Tooling;
 use sentinel0_proto::ConfigSummary;
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tracing::warn;
 
@@ -13,24 +15,6 @@ use tracing::warn;
 pub enum FileAccess {
     Read,
     ReadWrite,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecMode {
-    Allowlist,
-    Strict,
-    Unrestricted,
-}
-
-impl ExecMode {
-    #[must_use = "the returned string is the protocol spelling for the selected value"]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Allowlist => "allowlist",
-            Self::Strict => "strict",
-            Self::Unrestricted => "unrestricted",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,11 +42,9 @@ pub struct ServiceSpec {
 
 #[derive(Debug, Clone)]
 pub struct Policy {
-    pub exec_mode: ExecMode,
-    pub exec_strict: bool,
-    pub exec_enforce_allowlist: bool,
+    /// None means no textual command admission filter.
+    pub command_policy: Option<Arc<dyn CommandPolicy>>,
     pub disabled_ops: BTreeSet<String>,
-    pub allowed_commands: Vec<String>,
     pub services: BTreeMap<String, ServiceSpec>,
     pub playbooks: BTreeMap<String, yaml_serde::Value>,
     pub hostname_label: Option<String>,
@@ -95,11 +77,8 @@ const DEFAULT_UPLOAD_BASE: &str = r"C:\ProgramData\SentinelO2\uploads";
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            exec_mode: ExecMode::Allowlist,
-            exec_strict: false,
-            exec_enforce_allowlist: true,
+            command_policy: None,
             disabled_ops: BTreeSet::new(),
-            allowed_commands: Vec::new(),
             services: BTreeMap::new(),
             playbooks: BTreeMap::new(),
             hostname_label: None,
@@ -148,7 +127,7 @@ pub enum PolicyError {
 struct RawPolicy {
     agent: RawAgent,
     exec: RawExec,
-    allowed_commands: Vec<String>,
+    allowed_commands: Option<Vec<String>>,
     services: BTreeMap<String, RawService>,
     locations: BTreeMap<String, RawLocation>,
     playbooks: BTreeMap<String, yaml_serde::Value>,
@@ -567,82 +546,61 @@ fn parse_tooling(raw: RawTooling) -> Tooling {
     }
 }
 
-fn parse_exec_mode(
-    raw: Option<&str>,
-    exec_strict: bool,
-    legacy_enforce_allowlist: Option<bool>,
-) -> ExecMode {
-    if let Some(raw) = raw {
-        let mode = raw.trim().to_ascii_lowercase();
-        let parsed = match mode.as_str() {
-            "allowlist" => ExecMode::Allowlist,
-            "strict" => ExecMode::Strict,
-            "unrestricted" => ExecMode::Unrestricted,
-            _ => {
-                warn!(value = %raw, "invalid exec_mode; falling back to allowlist");
-                ExecMode::Allowlist
-            }
-        };
-        if exec_strict && parsed != ExecMode::Strict {
-            warn!(
-                exec_mode = parsed.as_str(),
-                "exec_mode overrides legacy exec_strict"
-            );
+fn configured_command_policy(
+    mode: Option<&str>,
+    strict: bool,
+    enforce: Option<bool>,
+    entries: Option<Vec<String>>,
+    tooling: &Tooling,
+) -> Result<Option<Arc<dyn CommandPolicy>>, PolicyError> {
+    let explicit = mode.map(|value| value.trim().to_ascii_lowercase());
+    let mode = explicit.as_deref().unwrap_or({
+        if strict {
+            "strict"
+        } else if enforce == Some(false) {
+            "unrestricted"
+        } else if enforce == Some(true) || entries.is_some() {
+            "allowlist"
+        } else {
+            "unrestricted"
         }
-        if let Some(legacy) = legacy_enforce_allowlist {
-            let legacy_mode = if legacy {
-                ExecMode::Allowlist
-            } else {
-                ExecMode::Unrestricted
-            };
-            if legacy_mode != parsed {
-                warn!(
-                    exec_mode = parsed.as_str(),
-                    legacy_enforce_allowlist = legacy,
-                    "exec_mode overrides legacy exec.enforce_allowlist"
-                );
+    });
+    match mode {
+        "unrestricted" => Ok(None),
+        "allowlist" | "strict" => {
+            #[cfg(feature = "command-allowlist")]
+            {
+                Ok(Some(Arc::new(
+                    sentinel0_command_allowlist::Allowlist::new(
+                        entries.unwrap_or_default(),
+                        mode == "strict",
+                    )
+                    .with_normalizer(Arc::new(tooling.clone())),
+                )))
+            }
+            #[cfg(not(feature = "command-allowlist"))]
+            {
+                let _ = tooling;
+                Err(PolicyError::InvalidValue {
+                    field: "exec_mode",
+                    message: format!(
+                        "{mode} requires an agent built with the command-allowlist feature; choose unrestricted explicitly to remove the filter"
+                    ),
+                })
             }
         }
-        return parsed;
-    }
-
-    if exec_strict {
-        ExecMode::Strict
-    } else if legacy_enforce_allowlist == Some(false) {
-        ExecMode::Unrestricted
-    } else {
-        ExecMode::Allowlist
+        _ => Err(PolicyError::InvalidValue {
+            field: "exec_mode",
+            message: format!("unknown command policy {mode:?}"),
+        }),
     }
 }
 
 impl Policy {
     /// # Errors
-    /// Returns an error only when the policy file cannot be read. Invalid text or YAML is logged and
-    /// falls back to the built-in deny-by-default policy so the agent can still come online.
+    /// Missing, invalid or unreadable configuration is an error. An empty
+    /// YAML mapping explicitly selects the defaults.
     pub fn from_file(path: &Path) -> Result<Self, PolicyError> {
-        if !path.exists() {
-            warn!(path = %path.display(), "policy file missing; loading built-in defaults");
-            return Ok(Self::default());
-        }
-        let bytes = fs::read(path).map_err(|source| PolicyError::Read {
-            path: path.into(),
-            source,
-        })?;
-        match Self::from_bytes(path, &bytes) {
-            Ok(policy) => Ok(policy),
-            Err(error) => {
-                warn!(path = %path.display(), %error, "policy is invalid; loading built-in defaults");
-                Ok(Self::default())
-            }
-        }
-    }
-
-    /// # Errors
-    /// Returns an error when the policy file cannot be read, decoded as UTF-8, parsed, or validated.
-    pub fn from_file_strict(path: &Path) -> Result<Self, PolicyError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
         let bytes = fs::read(path).map_err(|source| PolicyError::Read {
             path: path.into(),
             source,
@@ -716,18 +674,21 @@ impl Policy {
             });
         }
         let tooling = parse_tooling(tooling);
-        let exec_mode = parse_exec_mode(exec_mode.as_deref(), exec_strict, exec.enforce_allowlist);
+        let command_policy = configured_command_policy(
+            exec_mode.as_deref(),
+            exec_strict,
+            exec.enforce_allowlist,
+            allowed_commands,
+            &tooling,
+        )?;
 
         let policy = Self {
-            exec_mode,
-            exec_strict: exec_mode == ExecMode::Strict,
-            exec_enforce_allowlist: exec_mode != ExecMode::Unrestricted,
+            command_policy,
             disabled_ops: disabled_ops
                 .into_iter()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
                 .collect(),
-            allowed_commands,
             services,
             playbooks,
             hostname_label,
@@ -748,30 +709,36 @@ impl Policy {
             tooling,
         };
 
-        if policy.exec_mode != ExecMode::Unrestricted && policy.allowed_commands.is_empty() {
-            warn!(
-                "exec allowlist enforcement is enabled with no allowed_commands; exec is deny-all"
-            );
-        }
         Ok(policy)
     }
 
-    #[must_use = "the result determines whether the command satisfies the configured policy"]
-    pub fn is_command_allowed(&self, command: &str) -> bool {
-        let command = self.tooling.without_unattended_flag(command.trim());
-        !command.is_empty()
-            && self.allowed_commands.iter().any(|allowed| {
-                let allowed = self.tooling.without_unattended_flag(allowed.trim());
-                if allowed.is_empty() {
-                    return true;
-                }
-                let Some(rest) = command.strip_prefix(allowed.as_ref()) else {
-                    return false;
-                };
-                rest.is_empty()
-                    || allowed.ends_with('/')
-                    || rest.chars().next().is_some_and(char::is_whitespace)
-            })
+    #[must_use = "the value describes the active command policy"]
+    pub fn exec_mode(&self) -> &str {
+        self.command_policy
+            .as_ref()
+            .map_or("unrestricted", |policy| policy.name())
+    }
+
+    #[must_use = "the returned entries describe the configured command filter"]
+    pub fn allowed_commands(&self) -> &[String] {
+        self.command_policy
+            .as_ref()
+            .and_then(|policy| policy.allowed_commands())
+            .unwrap_or_default()
+    }
+
+    #[must_use = "the result indicates whether the active policy exposes an allowlist"]
+    pub fn exec_enforce_allowlist(&self) -> bool {
+        self.command_policy
+            .as_ref()
+            .is_some_and(|policy| policy.allowed_commands().is_some())
+    }
+
+    #[must_use = "the result indicates whether strict shell checks are configured"]
+    pub fn exec_strict(&self) -> bool {
+        self.command_policy
+            .as_ref()
+            .is_some_and(|policy| policy.strict_shell_checks())
     }
 
     #[must_use = "the result determines whether the requested service action is permitted"]
@@ -835,7 +802,7 @@ impl Policy {
     #[must_use = "the returned summary describes the effective policy configuration"]
     pub fn config_summary(&self) -> ConfigSummary {
         ConfigSummary {
-            allowed_command_count: Some(self.allowed_commands.len() as u64),
+            allowed_command_count: Some(self.allowed_commands().len() as u64),
             file_ops_path_count: Some(self.file_ops_paths.len() as u64),
             file_ops_rw_count: Some(
                 self.file_ops_paths
@@ -854,17 +821,13 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "command-allowlist"))]
     #[test]
-    fn unattended_flags_do_not_change_command_authorization() {
-        let policy = Policy {
-            allowed_commands: vec![
-                "sudo cat".into(),
-                "/usr/bin/sudo -n grep".into(),
-                "systemctl status".into(),
-            ],
-            ..Policy::default()
-        };
+    fn unattended_flags_do_not_change_command_authorization() -> TestResult {
+        let policy = parse(
+            "allowed_commands: ['sudo cat', '/usr/bin/sudo -n grep', 'systemctl status', '/usr/local/bin/elevate cat']\ntooling:\n  executables:\n    sudo: /usr/local/bin/elevate",
+        )?;
+        let filter = policy.command_policy.as_ref().test_value()?;
         for command in [
             "sudo cat /etc/hostname",
             "sudo -n cat /etc/hostname",
@@ -872,8 +835,9 @@ mod tests {
             "/usr/bin/sudo grep x y",
             "/usr/bin/sudo -n grep x y",
             "systemctl --no-ask-password status foo",
+            "/usr/local/bin/elevate -n cat /etc/hostname",
         ] {
-            assert!(policy.is_command_allowed(command), "{command}");
+            assert!(filter.check(command).is_ok(), "{command}");
         }
         for command in [
             "sudo -n bash",
@@ -881,9 +845,11 @@ mod tests {
             "sudo catfish",
             "/usr/bin/sudo -n cat",
             "systemctl --no-ask-password restart foo",
+            "/usr/local/bin/elevate -u root cat /etc/hostname",
         ] {
-            assert!(!policy.is_command_allowed(command), "{command}");
+            assert!(filter.check(command).is_err(), "{command}");
         }
+        Ok(())
     }
 
     use super::*;
@@ -910,8 +876,8 @@ mod tests {
     fn actual_core_fields_parse_with_official_defaults() -> TestResult {
         let policy = parse(
             r#"
-allowed_commands: [git, "sudo systemctl"]
 exec:
+
   timeout_default: 30
   timeout_max: 3600
 services:
@@ -936,10 +902,8 @@ upload_base: /var/lib/sentinelx/uploads
         )?;
         assert_eq!(policy.exec_timeout_default, 30);
         assert_eq!(policy.exec_timeout_max, 3600);
-        assert_eq!(policy.exec_mode, ExecMode::Allowlist);
-        assert!(policy.exec_enforce_allowlist);
-        assert!(policy.is_command_allowed("git status"));
-        assert!(!policy.is_command_allowed("curl example.com"));
+        assert_eq!(policy.exec_mode(), "unrestricted");
+        assert!(!policy.exec_enforce_allowlist());
         assert!(policy.service_action_allowed("nginx", "restart"));
         assert_eq!(policy.preferred_profile.as_deref(), Some("compact"));
         assert_eq!(policy.file_ops_paths.len(), 2);
@@ -966,46 +930,70 @@ services:
     }
 
     #[test]
-    fn exec_mode_defaults_to_allowlist_and_explicit_mode_wins() -> TestResult {
-        let policy = parse("allowed_commands: [git]\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Allowlist);
-        assert!(policy.exec_enforce_allowlist);
-
-        let policy = parse("allowed_commands: [git]\nexec_strict: true\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Strict);
-
-        let policy =
-            parse("allowed_commands: [git]\nexec_strict: true\nexec_mode: unrestricted\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Unrestricted);
-        assert!(!policy.exec_enforce_allowlist);
-
-        let policy = parse("allowed_commands: [git]\nexec_mode: nonsense\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Allowlist);
-
-        let policy = parse("allowed_commands: [git]\nexec:\n  enforce_allowlist: false\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Unrestricted);
-        assert!(!policy.exec_enforce_allowlist);
-
-        let policy = parse("allowed_commands: [git]\nexec:\n  enforce_allowlist: true\n")?;
-        assert_eq!(policy.exec_mode, ExecMode::Allowlist);
-
-        let policy = parse(
-            "allowed_commands: [git]\nexec_mode: strict\nexec:\n  enforce_allowlist: false\n",
-        )?;
-        assert_eq!(policy.exec_mode, ExecMode::Strict);
+    fn command_policy_is_opt_in() -> TestResult {
+        assert!(Policy::default().command_policy.is_none());
+        assert!(parse("{}")?.command_policy.is_none());
+        assert!(parse("exec_mode: unrestricted")?.command_policy.is_none());
+        assert!(parse("exec_mode: nonsense").is_err());
         Ok(())
     }
 
     #[test]
-    fn allowlist_entries_match_whole_words_not_prefixes() {
-        let policy = Policy {
-            allowed_commands: vec!["ls".into(), "/usr/bin/".into()],
-            ..Policy::default()
-        };
-        assert!(policy.is_command_allowed("ls"));
-        assert!(policy.is_command_allowed("ls -la"));
-        assert!(!policy.is_command_allowed("lsof"));
-        assert!(policy.is_command_allowed("/usr/bin/env"));
+    fn config_load_never_falls_back_to_unfiltered_on_error() -> TestResult {
+        let dir = tempdir().test_value()?;
+        let path = dir.path().join("config.yaml");
+        assert!(Policy::from_file(&path).is_err());
+        std::fs::write(&path, "exec_mode: unknown").test_value()?;
+        assert!(Policy::from_file(&path).is_err());
+        std::fs::write(&path, "{}").test_value()?;
+        assert!(Policy::from_file(&path)?.command_policy.is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "command-allowlist")]
+    #[test]
+    fn explicit_allowlist_configuration_selects_module() -> TestResult {
+        for (text, mode) in [
+            ("allowed_commands: [git]", "allowlist"),
+            ("exec_mode: allowlist\nallowed_commands: [git]", "allowlist"),
+            ("exec_mode: strict\nallowed_commands: [git]", "strict"),
+            ("exec_strict: true\nallowed_commands: [git]", "strict"),
+            (
+                "exec:\n  enforce_allowlist: true\nallowed_commands: [git]",
+                "allowlist",
+            ),
+        ] {
+            let policy = parse(text)?;
+            assert_eq!(policy.exec_mode(), mode);
+            assert!(policy.exec_enforce_allowlist());
+            let filter = policy.command_policy.as_ref().test_value()?;
+            assert!(filter.check("git status").is_ok());
+            assert!(filter.check("curl example.com").is_err());
+        }
+        assert!(
+            parse("exec_mode: unrestricted\nallowed_commands: [git]")?
+                .command_policy
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "command-allowlist"))]
+    #[test]
+    fn configured_but_unavailable_filter_is_not_silently_removed() -> TestResult {
+        for text in [
+            "allowed_commands: [git]",
+            "allowed_commands: []",
+            "exec_mode: strict",
+            "exec_mode: allowlist",
+        ] {
+            assert!(parse(text).is_err());
+            let dir = tempdir().test_value()?;
+            let config = dir.path().join("config.yaml");
+            std::fs::write(&config, text).test_value()?;
+            assert!(Policy::from_file(&config).is_err());
+        }
+        Ok(())
     }
 
     #[test]

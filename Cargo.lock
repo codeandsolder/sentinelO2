@@ -1673,7 +1673,6 @@ version = "0.1.0"
 dependencies = [
  "atomic-write-file",
  "base64 0.23.1",
- "brush-parser",
  "clap",
  "flate2",
  "futures-util",
@@ -1688,6 +1687,8 @@ dependencies = [
  "rand",
  "regex",
  "renamest",
+ "sentinel0-command-allowlist",
+ "sentinel0-command-policy",
  "sentinel0-proto",
  "sentinel0-transport",
  "serde",
@@ -1712,6 +1713,22 @@ dependencies = [
  "wreq",
  "wreq-util",
  "yaml_serde",
+]
+
+[[package]]
+name = "sentinel0-command-allowlist"
+version = "0.1.0"
+dependencies = [
+ "sentinel0-command-policy",
+ "serde_json",
+]
+
+[[package]]
+name = "sentinel0-command-policy"
+version = "0.1.0"
+dependencies = [
+ "brush-parser",
+ "serde_json",
 ]
 
 [[package]]

@@ -74,7 +74,9 @@ pub mod progressive_help;
 pub mod project_snapshot;
 pub mod rotation;
 pub mod script;
-pub mod segment;
+pub use sentinel0_command_policy::{
+    CommandPolicy, Rejection as CommandRejection, shell as segment,
+};
 pub mod shell;
 pub mod ssh_target;
 pub mod staging;
