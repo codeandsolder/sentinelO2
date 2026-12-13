@@ -20,14 +20,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Resolve the native quarantined compiler
         id: compiler
-        uses: codeandsolder/ci-workflows/.github/actions/resolve-rust-toolchain@340cae526de957da45896ceb09e7478efe50720a # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/resolve-rust-toolchain@65d1c3141a3e46dbd0c50eaabea0de59eca580bc # ci-release
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.compiler.outputs.channel }}
           components: clippy,rustfmt
           targets: wasm32-unknown-unknown
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@65d1c3141a3e46dbd0c50eaabea0de59eca580bc # ci-release
         with:
           rust-toolchain: ${{ steps.compiler.outputs.channel }}
       - name: Format
@@ -43,13 +43,13 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@340cae526de957da45896ceb09e7478efe50720a # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@65d1c3141a3e46dbd0c50eaabea0de59eca580bc # ci-release
 
   merge-gate:
     name: Hub build merge gate
     needs: [rust]
     if: ${{ always() }}
-    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@340cae526de957da45896ceb09e7478efe50720a # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/merge-gate.yml@65d1c3141a3e46dbd0c50eaabea0de59eca580bc # ci-release
     with:
       needs-json: ${{ toJSON(needs) }}
       expected-results: |
