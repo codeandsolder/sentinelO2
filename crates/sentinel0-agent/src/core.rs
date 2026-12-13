@@ -870,8 +870,8 @@ impl CoreDispatcher {
                 json!({
                     "dashboard": "https://mcp.sentinelx.app/dashboard",
                     "upstream": "https://github.com/pensados/sentinelx-cloud-core",
-                    "compatibility_fork": "https://github.com/codeandsolder/sentinelO2-cloud-core",
-                    "issues": "https://github.com/codeandsolder/sentinelO2-cloud-core/issues",
+                    "compatibility_fork": "https://github.com/codeandsolder/sentinelO2",
+                    "issues": "https://github.com/codeandsolder/sentinelO2/issues",
                 }),
             ),
             (

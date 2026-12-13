@@ -51,6 +51,18 @@ jobs:
         shellcheck scripts/install-linux.sh
       rustflags: "-C target-cpu=x86-64-v2"
 
+  hub-worker-wasm:
+    name: Hub Worker WASM
+    permissions:
+      contents: read
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@34fe4fa7a8b2c073242d9fa795369485f8647b1e # main
+    with:
+      runner: ubuntu-26.04
+      rust-targets: wasm32-unknown-unknown
+      rustflags: "-C debuginfo=0"
+      command: |
+        cargo clippy --locked -p sentinel0-hub-worker --target wasm32-unknown-unknown --all-targets -- -D warnings
+
   rust-windows:
     name: Rust Windows native check and smoke
     permissions:

@@ -1,14 +1,39 @@
-# SentinelO2 — unofficial SentinelX Rust RIR
+# SentinelO2 — Rust agent and open Hub
 
-An **unofficial**, compatibility-first Rust reimplementation of the official SentinelX agent. This project is not affiliated with or endorsed by Pensa Software; the official agent lives at [pensados/sentinelx-cloud-core](https://github.com/pensados/sentinelx-cloud-core).
+An **unofficial**, compatibility-first Rust implementation of the SentinelX agent and an independent open Hub. This project is not affiliated with or endorsed by Pensa Software; the official agent lives at [pensados/sentinelx-cloud-core](https://github.com/pensados/sentinelx-cloud-core).
 
-**Current scope is deliberately boring:** match SentinelX 1:1 closely enough
-that the Python and Rust agents can be swapped without changing workflows,
-while fixing bugs that are not part of the hosted wire contract.
+The agent preserves the observable SentinelX contract while correcting known
+implementation bugs. The open Hub implements the same protocol independently.
+Both share one Cargo workspace and a local protocol crate; their deployment
+targets remain independent.
 
-This is not the Sentinel0² redesign. P2P transport, session containers,
-reviewer policy, MQTT/QUIC and other 2.0 ideas stay out of this implementation
-until the drop-in replacement has been used in anger.
+## Workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `sentinel0-proto` | Shared wire types and protocol validation |
+| `sentinel0-transport` | Agent transport primitives |
+| `sentinel0-agent` | Native Linux and Windows agent |
+| `sentinel0-hub-core` | Portable Hub routing, persistence policy, MCP and transfers |
+| `sentinel0-hub-native` | Native Hub reference server |
+| `sentinel0-hub-worker` | Cloudflare Workers / Durable Objects Hub |
+| `sentinel0-upstream-parity` | Upstream release maintenance tooling |
+
+The Hub uses the workspace protocol directly, not a separately pinned Git
+dependency. See [Hub setup and deployment](docs/hub.md) and
+[agent compatibility](COMPATIBILITY.md).
+
+Run the native workspace checks with the configured compiler cache:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-targets
+rustup target add wasm32-unknown-unknown
+cargo clippy --locked -p sentinel0-hub-worker --target wasm32-unknown-unknown --all-targets -- -D warnings
+```
+
+## Agent compatibility
 
 The Rust agent implements the full 31-op SentinelX protocol surface and the
 reviewed Linux feature set through upstream core 0.23.56 / protocol 1.13.5,
@@ -27,7 +52,7 @@ heartbeat rather than a second native WebSocket keepalive timer — are tracked 
 by differential testing are reported upstream.
 
 Verification currently includes:
-- the full workspace suite on the pinned Rust 1.99.1 toolchain;
+- the full native workspace suite on the pinned Rust toolchain, plus Worker WASM validation;
 - real local WebSocket lifecycle and binary-transfer integration tests;
 - official Python-generated protocol fixtures and property tests;
 - Clippy with warnings denied and workspace lint policy;
