@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use std::fs;
 use std::{io, path::Path};
 
@@ -108,6 +107,65 @@ pub fn regular_create_mode(parent: &Path) -> io::Result<u32> {
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(parent)?;
     Ok(probe.as_file().metadata()?.permissions().mode() & 0o777)
+}
+
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = parent;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clone_symlink(_src: &Path, dst: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, dst)
+}
+#[cfg(windows)]
+fn clone_symlink(src: &Path, dst: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    if src.is_dir() {
+        symlink_dir(target, dst)
+    } else {
+        symlink_file(target, dst)
+    }
+}
+
+pub(crate) fn copy_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(src)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        let target = fs::read_link(src)?;
+        clone_symlink(src, dst, &target)?;
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dst, metadata.permissions())?;
+        #[cfg(unix)]
+        fs::File::open(dst)?.sync_all()?;
+        return Ok(());
+    }
+    if file_type.is_file() {
+        let mut source = fs::File::open(src)?;
+        let mut destination = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?;
+        io::copy(&mut source, &mut destination)?;
+        destination.set_permissions(metadata.permissions())?;
+        destination.sync_all()?;
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("unsupported filesystem entry type: {}", src.display()),
+    ))
 }
 
 #[cfg(test)]

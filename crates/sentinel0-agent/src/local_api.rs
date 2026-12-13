@@ -1008,20 +1008,11 @@ async fn call_via_run_as(
             captured,
             cleanup_error,
             ..
-        } => {
-            let mut details = Map::new();
-            if captured.left_running {
-                details.insert("left_running".into(), Value::Bool(true));
-            }
-            if let Some(error) = cleanup_error {
-                details.insert("cleanup_error".into(), Value::String(error));
-            }
-            Err(HandlerError::with_details(
-                "timeout",
-                format!("{} did not answer in time", endpoint.name),
-                details,
-            ))
-        }
+        } => Err(HandlerError::with_details(
+            "timeout",
+            format!("{} did not answer in time", endpoint.name),
+            crate::process_output::timeout_cleanup_details(&captured, cleanup_error),
+        )),
     }
 }
 

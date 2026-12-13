@@ -46,6 +46,7 @@ pub(crate) mod test_support {
     }
 }
 
+mod backup;
 pub mod core;
 pub mod edit;
 pub mod edit_upload;
