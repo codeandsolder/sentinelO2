@@ -27,6 +27,6 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { workspace = true, features = ["connect"] }
 sha2.workspace = true
 tower.workspace = true
