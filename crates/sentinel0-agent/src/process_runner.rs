@@ -509,6 +509,10 @@ fn configure_command(
     argv: &[String],
     options: &RunOptions<'_>,
 ) -> Result<Command, ProcessFailure> {
+    let argv = policy
+        .tooling
+        .unattended_argv(argv)
+        .map_err(ProcessFailure::Setup)?;
     let Some(program) = argv.first() else {
         return Err(ProcessFailure::Setup(HandlerError::new(
             "invalid_payload",

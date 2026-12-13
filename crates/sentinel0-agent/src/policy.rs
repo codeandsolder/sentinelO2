@@ -758,14 +758,14 @@ impl Policy {
 
     #[must_use = "the result determines whether the command satisfies the configured policy"]
     pub fn is_command_allowed(&self, command: &str) -> bool {
-        let command = command.trim();
+        let command = self.tooling.without_unattended_flag(command.trim());
         !command.is_empty()
             && self.allowed_commands.iter().any(|allowed| {
-                let allowed = allowed.trim();
+                let allowed = self.tooling.without_unattended_flag(allowed.trim());
                 if allowed.is_empty() {
                     return true;
                 }
-                let Some(rest) = command.strip_prefix(allowed) else {
+                let Some(rest) = command.strip_prefix(allowed.as_ref()) else {
                     return false;
                 };
                 rest.is_empty()
@@ -854,6 +854,38 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn unattended_flags_do_not_change_command_authorization() {
+        let policy = Policy {
+            allowed_commands: vec![
+                "sudo cat".into(),
+                "/usr/bin/sudo -n grep".into(),
+                "systemctl status".into(),
+            ],
+            ..Policy::default()
+        };
+        for command in [
+            "sudo cat /etc/hostname",
+            "sudo -n cat /etc/hostname",
+            "sudo --non-interactive cat /etc/hostname",
+            "/usr/bin/sudo grep x y",
+            "/usr/bin/sudo -n grep x y",
+            "systemctl --no-ask-password status foo",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command}");
+        }
+        for command in [
+            "sudo -n bash",
+            "sudo -n -u root cat /etc/hostname",
+            "sudo catfish",
+            "/usr/bin/sudo -n cat",
+            "systemctl --no-ask-password restart foo",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command}");
+        }
+    }
+
     use super::*;
     use crate::test_support::{TestResult, TestValue as _};
     use tempfile::tempdir;
