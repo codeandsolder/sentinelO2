@@ -3,6 +3,8 @@ resolver = "3"
 members = [
   "crates/sentinel0-proto",
   "crates/sentinel0-agent",
+  "crates/sentinel0-command-policy",
+  "crates/sentinel0-command-allowlist",
   "crates/sentinel0-transport",
   "tools/upstream-parity",
 ]

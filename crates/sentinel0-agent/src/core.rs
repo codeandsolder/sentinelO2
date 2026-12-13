@@ -2,7 +2,7 @@ use crate::{
     DispatchContext, DispatchResponse, Dispatcher, edit, fileops,
     handler_error::{HandlerError, HandlerResult, require_str},
     host,
-    policy::{ExecMode, Policy, ServiceSpec},
+    policy::{Policy, ServiceSpec},
     segment, shell,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -367,8 +367,10 @@ impl CoreDispatcher {
                     "exec_timeout_default": self.policy.exec_timeout_default,
                     "exec_timeout_max": self.policy.exec_timeout_max,
                     "exec_capture_max_bytes": self.policy.exec_capture_max_bytes,
-                    "exec_mode": self.policy.exec_mode.as_str(),
-                    "exec_enforce_allowlist": self.policy.exec_enforce_allowlist,
+                    "exec_mode": self.policy.exec_mode(),
+                    "command_policy_active": self.policy.command_policy.is_some(),
+                    "builtin_command_allowlist_available": cfg!(feature = "command-allowlist"),
+                    "exec_enforce_allowlist": self.policy.exec_enforce_allowlist(),
                 }),
             ),
             (
@@ -386,7 +388,7 @@ impl CoreDispatcher {
             (
                 "policy_summary".into(),
                 json!({
-                    "allowed_commands": self.policy.allowed_commands.len(),
+                    "allowed_commands": self.policy.allowed_commands().len(),
                     "services": self.policy.services.len(),
                     "locations": location_count,
                     "playbooks": self.policy.playbooks.len(),
@@ -526,8 +528,8 @@ impl CoreDispatcher {
     }
 
     fn capability_unusable_commands(&self) -> Value {
-        if self.policy.exec_enforce_allowlist {
-            Self::unusable_commands_for(&self.policy.allowed_commands, Self::no_new_privileges())
+        if self.policy.exec_enforce_allowlist() {
+            Self::unusable_commands_for(self.policy.allowed_commands(), Self::no_new_privileges())
         } else {
             json!({})
         }
@@ -545,7 +547,7 @@ impl CoreDispatcher {
                 "allowed_commands".into(),
                 Value::Array(
                     self.policy
-                        .allowed_commands
+                        .allowed_commands()
                         .iter()
                         .cloned()
                         .map(Value::String)
@@ -565,12 +567,20 @@ impl CoreDispatcher {
             ),
             (
                 "exec_mode".into(),
-                Value::String(self.policy.exec_mode.as_str().into()),
+                Value::String(self.policy.exec_mode().into()),
             ),
-            ("exec_strict".into(), Value::Bool(self.policy.exec_strict)),
+            ("exec_strict".into(), Value::Bool(self.policy.exec_strict())),
+            (
+                "command_policy_active".into(),
+                Value::Bool(self.policy.command_policy.is_some()),
+            ),
+            (
+                "builtin_command_allowlist_available".into(),
+                Value::Bool(cfg!(feature = "command-allowlist")),
+            ),
             (
                 "exec_enforce_allowlist".into(),
-                Value::Bool(self.policy.exec_enforce_allowlist),
+                Value::Bool(self.policy.exec_enforce_allowlist()),
             ),
             (
                 "unusable_commands".into(),
@@ -640,8 +650,11 @@ impl CoreDispatcher {
             .file_ops_paths
             .iter()
             .any(|entry| entry.access == crate::policy::FileAccess::ReadWrite);
-        let exec_policy_allows_any = self.policy.exec_mode == ExecMode::Unrestricted
-            || !self.policy.allowed_commands.is_empty();
+        let exec_policy_allows_any = self
+            .policy
+            .command_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_any());
         let has_services = !self.policy.services.is_empty();
 
         let mut navigation = Map::from_iter([
@@ -681,17 +694,10 @@ impl CoreDispatcher {
             );
         }
         if self.help_ops_live(&[Op::Exec]) && exec_policy_allows_any {
-            let description = match self.policy.exec_mode {
-                ExecMode::Allowlist => {
-                    "run a shell command whose command segments are covered by allowed_commands"
-                }
-                ExecMode::Strict => {
-                    "run a shell command in strict mode; segments must be allowlisted and unsafe shell features are refused"
-                }
-                ExecMode::Unrestricted => {
-                    "run a shell command in unrestricted mode; allowed_commands is not enforced"
-                }
-            };
+            let description = self.policy.command_policy.as_ref().map_or(
+                "run a shell command in unrestricted mode; no textual command filter is installed",
+                |policy| policy.description(),
+            );
             navigation.insert("exec".into(), Value::String(description.into()));
         }
         if self.help_ops_live(&[Op::ScriptRun]) {
@@ -761,7 +767,7 @@ impl CoreDispatcher {
     fn allow_command_guidance(&self, offending: &str) -> String {
         let word = offending.split_whitespace().next().unwrap_or(offending);
         format!(
-            "If {word:?} is a plain command and is safe and routine, add it under allowed_commands with the operator's approval: (1) {}; (2) add a line for {word:?}; (3) {}; (4) confirm with capabilities that {word:?} is present. Shell assignments and stateful/meta constructs are intentionally not allowlistable; use script_run for those or for any one-off workflow that should not change policy.",
+            "If {word:?} is a plain command and is safe and routine, add it under allowed_commands with the operator's approval: (1) {}; (2) add a line for {word:?}; (3) {}; (4) confirm with capabilities that {word:?} is present. The optional textual filter is not a sandbox; review its configuration and scope.",
             self.config_edit_step(),
             Self::reload_agent_step()
         )
@@ -783,14 +789,13 @@ impl CoreDispatcher {
     fn help_extending_access(&self) -> Map<String, Value> {
         let config_writable = self.config_is_writable();
         let policy_guidance = self.policy_change_guidance();
-        let command = match self.policy.exec_mode {
-            ExecMode::Allowlist => format!(
-                "exec_mode is allowlist. Plain commands can be added under allowed_commands and then reloaded; shell assignments/stateful/meta constructs stay refused and belong in script_run. The configured add_allowed_command playbook may be used when available. {policy_guidance}"
-            ),
-            ExecMode::Strict => format!(
-                "exec_mode is strict. Plain commands can be added under allowed_commands and then reloaded; shell assignments/stateful/meta constructs stay refused, and the additional strict shell checks still apply. {policy_guidance}"
-            ),
-            ExecMode::Unrestricted => "exec_mode is unrestricted, so exec does not require an allowed_commands entry. OS permissions and the agent's runtime guardrails still apply.".into(),
+        let command = if let Some(policy) = &self.policy.command_policy {
+            format!(
+                "Active command policy: {}. Consult its configuration. {policy_guidance}",
+                policy.name()
+            )
+        } else {
+            "exec_mode is unrestricted; no textual command filter is installed. OS permissions and operation-specific checks still apply.".into()
         };
 
         Map::from_iter([
@@ -830,7 +835,7 @@ impl CoreDispatcher {
             (
                 "security_model".into(),
                 json!({
-                    "two_layers": "Every action must pass the SentinelX policy checks that apply to it and the agent OS account's permissions. Exec behavior is controlled by exec_mode (allowlist by default, strict, or unrestricted) and reported explicitly.",
+                    "two_layers": "Every action must pass the SentinelX policy checks that apply to it and the agent OS account's permissions. Exec may use an optional textual command filter, reported explicitly; it is not a sandbox and does not constrain script_run.",
                     "allowlist_errors": "path_not_allowed, command_not_allowed and service_not_allowed mean the host policy refused the requested scope.",
                     "permission_errors": "permission_denied means policy allowed the request but the operating-system account could not access the resource.",
                     "sudo": "read/list/search never escalate; edit may use sudo when requested; move/copy/delete/chmod/chown never sudo.",
@@ -927,8 +932,8 @@ impl CoreDispatcher {
             (
                 "policy".into(),
                 json!({
-                    "allowed_commands": self.policy.allowed_commands.len(),
-                    "exec_enforce_allowlist": self.policy.exec_enforce_allowlist,
+                    "allowed_commands": self.policy.allowed_commands().len(),
+                    "exec_enforce_allowlist": self.policy.exec_enforce_allowlist(),
                     "file_ops_paths": paths.len(),
                     "writable_paths": writable,
                     "services": self.policy.services.len(),
@@ -955,141 +960,52 @@ impl CoreDispatcher {
         )
     }
 
-    /// Report parsed allowlist failures consistently while retaining the
-    /// strict and chain parsers' distinct authorization semantics and wording.
-    fn validate_allowed_segments(
-        &self,
-        command: &str,
-        mode: ExecMode,
-        analysis: &Result<segment::Analysis, segment::UnparseableCommand>,
-    ) -> Result<(), HandlerError> {
-        let (parsed, segment_prefix, structure_prefix) = match mode {
-            ExecMode::Strict => (
-                analysis
-                    .as_ref()
-                    .map(|analysis| segment::first_unauthorised(&self.policy, analysis, false)),
-                "strict exec segment",
-                "strict command structure",
-            ),
-            ExecMode::Allowlist => (
-                analysis
-                    .as_ref()
-                    .map(|analysis| segment::first_unauthorised(&self.policy, analysis, true)),
-                "command segment",
-                "command structure",
-            ),
-            ExecMode::Unrestricted => return Ok(()),
-        };
-        match parsed {
-            Ok(None) => Ok(()),
-            Ok(Some(offending)) => {
-                let suggestion = self.allow_command_guidance(&offending);
-                Err(HandlerError::with_details(
-                    "command_not_allowed",
-                    format!(
-                        "{segment_prefix} {offending:?} is not covered by allowed_commands. {suggestion}"
-                    ),
+    fn validate_exec_policy(&self, command: &str) -> Result<(), HandlerError> {
+        if self.policy.tooling.forbid_direct_python {
+            let analysis = segment::analyze(command);
+            if let Some(kind) = self
+                .policy
+                .tooling
+                .shell_python_violation(command, analysis.as_ref().ok())
+            {
+                let replacement = if kind == "pip" {
+                    "uv pip … (or uv sync / uv tool install)"
+                } else {
+                    "uv run --no-project python …"
+                };
+                return Err(HandlerError::with_details(
+                    "use_uv",
+                    format!("direct {kind} invocation is disabled; use {replacement}"),
                     Map::from_iter([
                         ("command".into(), Value::String(command.into())),
-                        ("offending_segment".into(), Value::String(offending)),
-                        ("suggestion".into(), Value::String(suggestion)),
+                        ("replacement".into(), Value::String(replacement.into())),
                     ]),
-                ))
+                ));
             }
-            Err(segment::UnparseableCommand(reason)) => Err(HandlerError::with_details(
-                "command_not_allowed",
-                format!("{structure_prefix} cannot be checked safely: {reason}"),
-                Map::from_iter([
-                    ("command".into(), Value::String(command.into())),
-                    ("reason".into(), Value::String(reason.clone())),
-                ]),
-            )),
         }
-    }
-
-    fn validate_exec_policy(&self, command: &str) -> Result<(), HandlerError> {
-        if self.policy.exec_mode == ExecMode::Unrestricted
-            && !self.policy.tooling.forbid_direct_python
-        {
-            return Ok(());
-        }
-        let analysis = segment::analyze(command);
-        if let Some(kind) = self
-            .policy
-            .tooling
-            .shell_python_violation(command, analysis.as_ref().ok())
-        {
-            let replacement = if kind == "pip" {
-                "uv pip … (or uv sync / uv tool install)"
-            } else {
-                "uv run --no-project python …"
-            };
-            return Err(HandlerError::with_details(
-                "use_uv",
-                format!("direct {kind} invocation is disabled; use {replacement}"),
-                Map::from_iter([
-                    ("command".into(), Value::String(command.into())),
-                    ("replacement".into(), Value::String(replacement.into())),
-                ]),
-            ));
-        }
-
-        if self.policy.exec_mode != ExecMode::Unrestricted
-            && self.policy.allowed_commands.is_empty()
-        {
-            return Err(HandlerError::with_details(
-                "command_not_allowed",
-                "allowed_commands is empty for this host, so exec is deny-all and runs no command",
-                Map::from_iter([
-                    ("command".into(), Value::String(command.into())),
-                    ("allowed_commands".into(), Value::Array(Vec::new())),
-                ]),
-            ));
-        }
-        match self.policy.exec_mode {
-            ExecMode::Unrestricted => {}
-            ExecMode::Strict => {
-                if let Some(control) = segment::control_character(command) {
-                    return Err(HandlerError::new(
-                        "command_not_allowed",
-                        format!("strict exec refuses control character {control:?}"),
-                    ));
-                }
-                if let Some(substitution) = analysis
-                    .as_ref()
-                    .ok()
-                    .and_then(|analysis| analysis.substitution)
+        if let Some(policy) = &self.policy.command_policy {
+            policy.check(command).map_err(|rejection| {
+                let mut error = HandlerError {
+                    code: "command_not_allowed".into(),
+                    message: rejection.message,
+                    details: rejection.details,
+                };
+                if policy.allowed_commands().is_some()
+                    && let Some(offending) = error
+                        .details
+                        .get("offending_segment")
+                        .and_then(Value::as_str)
                 {
-                    return Err(HandlerError::with_details(
-                        "command_not_allowed",
-                        format!("strict exec refuses {substitution} command substitution"),
-                        Map::from_iter([
-                            ("command".into(), Value::String(command.into())),
-                            ("substitution".into(), Value::String(substitution.into())),
-                        ]),
-                    ));
+                    let suggestion = self.allow_command_guidance(offending);
+                    error.message.push(' ');
+                    error.message.push_str(&suggestion);
+                    error
+                        .details
+                        .insert("suggestion".into(), Value::String(suggestion));
                 }
-                if let Some(redirection) = analysis
-                    .as_ref()
-                    .ok()
-                    .and_then(|analysis| analysis.file_redirection.as_deref())
-                {
-                    return Err(HandlerError::with_details(
-                        "command_not_allowed",
-                        format!("strict exec refuses file redirection {redirection:?}"),
-                        Map::from_iter([
-                            ("command".into(), Value::String(command.into())),
-                            ("redirection".into(), Value::String(redirection.into())),
-                        ]),
-                    ));
-                }
-                self.validate_allowed_segments(command, ExecMode::Strict, &analysis)?;
-            }
-            ExecMode::Allowlist => {
-                self.validate_allowed_segments(command, ExecMode::Allowlist, &analysis)?;
-            }
+                error
+            })?;
         }
-
         Ok(())
     }
 
@@ -1431,11 +1347,19 @@ mod tests {
     use crate::test_support::{TestError as _, TestResult, TestValue as _};
     use tempfile::tempdir;
 
+    #[cfg(feature = "command-allowlist")]
+    fn filter(entries: &[&str], strict: bool) -> Option<Arc<dyn crate::CommandPolicy>> {
+        Some(Arc::new(sentinel0_command_allowlist::Allowlist::new(
+            entries.iter().map(|entry| (*entry).to_owned()).collect(),
+            strict,
+        )))
+    }
+
+    #[cfg(feature = "command-allowlist")]
     #[test]
     fn strict_exec_rejects_unparseable_shell_structure() -> TestResult {
         let policy = Policy {
-            exec_mode: ExecMode::Strict,
-            allowed_commands: vec!["echo".into()],
+            command_policy: filter(&["echo"], true),
             ..Policy::default()
         };
         let dispatcher = CoreDispatcher::new(policy, "/tmp/config".into(), "test");
@@ -1446,20 +1370,16 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "command-allowlist")]
     #[test]
     fn strict_and_allowlist_diagnostics_preserve_distinct_wording_and_details() -> TestResult {
         for (mode, rejected_prefix, structure_prefix) in [
-            (
-                ExecMode::Strict,
-                "strict exec segment",
-                "strict command structure",
-            ),
-            (ExecMode::Allowlist, "command segment", "command structure"),
+            (true, "strict exec segment", "strict command structure"),
+            (false, "command segment", "command structure"),
         ] {
             let dispatcher = CoreDispatcher::new(
                 Policy {
-                    exec_mode: mode,
-                    allowed_commands: vec!["echo".into()],
+                    command_policy: filter(&["echo"], mode),
                     ..Policy::default()
                 },
                 "/tmp/config".into(),
@@ -1774,11 +1694,12 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "command-allowlist")]
     #[test]
     fn allowlist_accepts_allowed_commands_touching_chain_separators() {
         let dispatcher = CoreDispatcher::new(
             Policy {
-                allowed_commands: vec!["uptime".into(), "pwd".into(), "ls".into()],
+                command_policy: filter(&["uptime", "pwd", "ls"], false),
                 ..Policy::default()
             },
             PathBuf::from("config.yaml"),
@@ -1788,12 +1709,13 @@ mod tests {
         assert!(dispatcher.validate_exec_policy("pwd&& ls").is_ok());
     }
 
+    #[cfg(feature = "command-allowlist")]
     #[test]
     fn allowlist_rejection_carries_actionable_policy_guidance() -> TestResult {
         let dir = tempdir().test_value()?;
         let config = dir.path().join("config.yaml");
         let policy = Policy {
-            allowed_commands: vec!["uptime".into()],
+            command_policy: filter(&["uptime"], false),
             file_ops_paths: vec![FileOpsPath {
                 path: dir.path().to_owned(),
                 access: FileAccess::ReadWrite,
@@ -1839,7 +1761,6 @@ mod tests {
                 path: dir.path().to_owned(),
                 access: FileAccess::ReadWrite,
             }],
-            allowed_commands: vec!["true".into()],
             ..Policy::default()
         };
         policy.services.insert(
@@ -1873,47 +1794,79 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn help_exec_matches_exec_mode() {
+    #[tokio::test]
+    async fn default_and_custom_command_policy() -> TestResult {
+        #[derive(Debug)]
+        struct OnlyFixture;
+        impl crate::CommandPolicy for OnlyFixture {
+            fn name(&self) -> &str {
+                "fixture"
+            }
+            fn description(&self) -> &str {
+                "custom fixture filter"
+            }
+            fn check(&self, command: &str) -> Result<(), crate::CommandRejection> {
+                if command == "printf ok" {
+                    Ok(())
+                } else {
+                    Err(crate::CommandRejection::new("fixture rejected"))
+                }
+            }
+        }
         let default = CoreDispatcher::new(Policy::default(), PathBuf::from("config.yaml"), "test");
-        let navigation = default.help_navigation();
-        assert!(!navigation.contains_key("exec"));
-        let access = default.help_extending_access();
-        assert!(matches!(
-            access["command"].as_str(),
-            Some(value) if value.contains("exec_mode is allowlist")
-        ));
-
-        let unrestricted = CoreDispatcher::new(
+        assert!(
+            default.help_navigation()["exec"]
+                .as_str()
+                .is_some_and(|s| s.contains("unrestricted mode"))
+        );
+        assert!(default.validate_exec_policy("cd /tmp; printf ok").is_ok());
+        let dir = tempdir().test_value()?;
+        let custom = CoreDispatcher::new(
             Policy {
-                exec_mode: ExecMode::Unrestricted,
-                exec_enforce_allowlist: false,
+                command_policy: Some(Arc::new(OnlyFixture)),
+                audit_path: dir.path().join("audit.jsonl"),
                 ..Policy::default()
             },
             PathBuf::from("config.yaml"),
             "test",
         );
-        let navigation = unrestricted.help_navigation();
-        assert!(matches!(
-            navigation["exec"].as_str(),
-            Some(value) if value.contains("unrestricted mode")
-        ));
-
-        let strict = CoreDispatcher::new(
-            Policy {
-                exec_mode: ExecMode::Strict,
-                exec_strict: true,
-                allowed_commands: vec!["git".into()],
-                ..Policy::default()
-            },
-            PathBuf::from("config.yaml"),
-            "test",
+        assert_eq!(custom.policy.exec_mode(), "fixture");
+        assert!(!custom.policy.exec_enforce_allowlist());
+        assert_eq!(custom.help_navigation()["exec"], "custom fixture filter");
+        assert!(custom.validate_exec_policy("printf ok").is_ok());
+        assert_eq!(
+            custom
+                .validate_exec_policy("printf denied")
+                .test_error()?
+                .message,
+            "fixture rejected"
         );
-        let navigation = strict.help_navigation();
-        assert!(matches!(
-            navigation["exec"].as_str(),
-            Some(value) if value.contains("strict mode")
-        ));
+        assert_eq!(
+            custom
+                .validate_exec_policy("python3 -c 'print(1)'")
+                .test_error()?
+                .code,
+            "use_uv"
+        );
+        let payload = |source: &str| {
+            Map::from_iter([(
+                "command".into(),
+                Value::String(format!("b64,{}", STANDARD.encode(source))),
+            )])
+        };
+        let allowed = custom
+            .dispatch("custom-allowed", Op::Exec, payload("printf ok"))
+            .await
+            .message;
+        assert!(matches!(allowed, Message::Response { ok: true, .. }));
+        let denied = custom
+            .dispatch("custom-denied", Op::Exec, payload("printf denied"))
+            .await
+            .message;
+        assert!(
+            matches!(denied, Message::Response { ok: false, error: Some(error), .. } if error.code == "command_not_allowed")
+        );
+        Ok(())
     }
 
     #[test]
@@ -1952,13 +1905,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "command-allowlist")]
     #[tokio::test]
     async fn exec_b64_command_is_checked_after_decoding() -> TestResult {
         let dir = tempdir().test_value()?;
         let policy = Policy {
             audit_path: dir.path().join("audit.jsonl"),
-            allowed_commands: vec!["printf".into()],
-            exec_enforce_allowlist: true,
+            command_policy: filter(&["printf"], false),
             ..Policy::default()
         };
         let dispatcher = CoreDispatcher::new(policy, "/tmp/config".into(), "test");
@@ -2015,15 +1968,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "command-allowlist")]
     #[tokio::test]
     async fn exec_preserves_assignment_shaped_arguments_as_data() -> TestResult {
-        for mode in [ExecMode::Allowlist, ExecMode::Strict] {
+        for mode in [false, true] {
             let dir = tempdir().test_value()?;
             let dispatcher = CoreDispatcher::new(
                 Policy {
                     audit_path: dir.path().join("audit.jsonl"),
-                    exec_mode: mode,
-                    allowed_commands: vec!["printf".into()],
+                    command_policy: filter(&["printf"], mode),
                     ..Policy::default()
                 },
                 "/tmp/config".into(),
@@ -2067,7 +2020,6 @@ mod tests {
         std::fs::write(&file, "hello").test_value()?;
         let policy = Policy {
             audit_path: dir.path().join("audit.jsonl"),
-            allowed_commands: vec!["printf".into()],
             file_ops_paths: vec![FileOpsPath {
                 path: dir.path().to_owned(),
                 access: FileAccess::ReadWrite,
@@ -2219,13 +2171,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "command-allowlist")]
     #[tokio::test]
     async fn empty_exec_allowlist_is_deny_all_even_for_concession_commands() -> TestResult {
-        for mode in [ExecMode::Allowlist, ExecMode::Strict] {
+        for mode in [false, true] {
             let dispatcher = CoreDispatcher::new(
                 Policy {
-                    exec_mode: mode,
-                    allowed_commands: Vec::new(),
+                    command_policy: filter(&[], mode),
                     ..Policy::default()
                 },
                 PathBuf::from("/tmp/config.yaml"),

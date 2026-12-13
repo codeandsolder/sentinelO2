@@ -46,8 +46,23 @@ The `exec` operation accepts ordinary UTF-8 shell text in `command`. For multili
 
 The agent decodes this prefix before direct-Python, strict-segmentation, and command-allowlist checks. Invalid Base64 or decoded non-UTF-8 is rejected as `invalid_payload`; encoded commands do not bypass normal exec policy.
 
-## Exec allowlist
+## Optional command admission policy
 
-`exec_mode` is the authoritative command policy. It accepts `allowlist` (the default), `strict`, or `unrestricted`. `allowlist` checks every command segment against `allowed_commands` with whole-word matching; `strict` additionally refuses unsafe shell control characters, substitutions, redirections, and unsafe pipeline-filter forms; `unrestricted` skips the command allowlist. In both `allowlist` and `strict`, the checked shell program may not mutate parent-shell command-resolution state: assignment words, assignment-style parameter/arithmetic expansion, `for`/`select`, stateful/meta builtins such as `cd`, `export`, `read`, `eval`, `command`, or `source`, and `printf -v` are refused even if their textual name is listed. Multi-step workflows that need mutable shell state belong in `script_run`.
+The default agent build has no textual command allowlist. Commands execute under the agent OS identity, subject to enabled operations, the OS permissions and independent tooling checks. This is not a shell sandbox. The optional allowlist only filters the submitted `exec` source; it does not mediate subprocesses, `script_run`, or structured operations.
 
-Legacy `exec_strict: true` is still accepted when `exec_mode` is absent. The older SentinelO²-only `exec.enforce_allowlist` switch is also accepted for migration when `exec_mode` is absent: `true` maps to `allowlist`, `false` maps to `unrestricted`. An explicit `exec_mode` wins over either legacy switch. `script_run` remains independent of `allowed_commands`.
+To build and activate the existing text filter:
+
+```sh
+cargo build -p sentinel0-agent --features command-allowlist
+```
+
+```yaml
+exec_mode: allowlist
+allowed_commands: [git, "sudo systemctl"]
+```
+
+The optional `sentinel0-command-allowlist` crate provides the existing whole-word/chain filter and the `strict` variant (which additionally rejects substitutions, file redirection, and control characters). The empty list denies all exec commands. A configured allowlist or strict mode is rejected when the binary does not include that module; it is never silently ignored. Explicit `exec_mode: unrestricted` disables the filter. Existing configurations with an explicit `allowed_commands` list or legacy opt-in flags also count as opting in when no mode is provided. Missing, invalid or unreadable configuration is an error; an empty YAML mapping explicitly selects the default policy.
+
+For a custom Rust integration, implement `sentinel0_command_policy::CommandPolicy` (or use its re-export from `sentinel0_agent`) and assign `Policy::command_policy = Some(Arc::new(MyPolicy))` before constructing `CoreDispatcher`. The interface receives decoded shell source, returns a structured rejection, and reports the active module name and description. No built-in allowlist dependency is needed. The optional `shell-analysis` feature exposes the existing limited shell analyzer for consumers that need it; it does not execute or sandbox commands.
+
+The `capabilities` response reports `exec_mode`, `command_policy_active`, and `builtin_command_allowlist_available`. The old list-related fields describe only an active policy that exposes a list. A custom filter can omit those details.

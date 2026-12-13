@@ -1,0 +1,17 @@
+[package]
+name = "sentinel0-command-policy"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+shell-analysis = ["dep:brush-parser"]
+
+[dependencies]
+brush-parser = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[lints]
+workspace = true

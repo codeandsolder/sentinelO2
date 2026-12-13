@@ -1,0 +1,13 @@
+[package]
+name = "sentinel0-command-allowlist"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sentinel0-command-policy = { path = "../sentinel0-command-policy", features = ["shell-analysis"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

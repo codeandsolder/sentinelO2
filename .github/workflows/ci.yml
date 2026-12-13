@@ -44,6 +44,7 @@ jobs:
         cargo fmt --all -- --check
         cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
         cargo test --locked --workspace --all-targets
+        cargo test --locked -p sentinel0-agent --features command-allowlist --lib
         deployment_test=$(cargo test --locked -p sentinel0-agent --bin sentinelx-core --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "sentinelx-core" and .profile.test == true) | .executable // empty')
         test -n "$deployment_test"
         sudo -- "$deployment_test" --ignored --exact deployment::tests::root_migrates_agent_state_to_another_account
@@ -60,8 +61,10 @@ jobs:
       runner: windows-2025
       command: |
         cargo check --locked --workspace --all-targets
+        cargo check --locked -p sentinel0-agent --all-targets --features command-allowlist
         cargo test --locked -p sentinel0-proto -p sentinel0-transport -p sentinel0-upstream-parity
         cargo test --locked -p sentinel0-agent --lib --tests -- --test-threads=4
+        cargo test --locked -p sentinel0-agent --lib --features command-allowlist -- --test-threads=4
         cargo run --locked -p sentinel0-agent --bin sentinelx-core -- --help >/dev/null
 
   fuzz-smoke:

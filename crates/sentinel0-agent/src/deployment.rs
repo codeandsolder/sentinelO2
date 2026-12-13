@@ -252,7 +252,7 @@ fn read_policy(path: &Path) -> Result<Policy, Box<dyn std::error::Error + Send +
         )
         .into());
     }
-    Ok(Policy::from_file_strict(&descriptor_path(&fd))?)
+    Ok(Policy::from_file(&descriptor_path(&fd))?)
 }
 
 fn approved_upload(policy: &Policy, user: &User, args: &PrepareDeployment) -> io::Result<()> {
