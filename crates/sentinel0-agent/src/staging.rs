@@ -6,6 +6,27 @@ use tracing::warn;
 
 pub const STAGING_DIRNAME: &str = ".sentinelx_uploads";
 
+pub(crate) fn random_upload_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+/// Create the validated session directory and any required child directory.
+/// The caller owns validation of its session identifier.
+pub(crate) fn upload_session_dir(
+    upload_base: &Path,
+    name: &str,
+    child: Option<&str>,
+) -> Result<PathBuf, crate::handler_error::HandlerError> {
+    use crate::handler_error::HandlerError;
+    let dir = staging_root(upload_base)
+        .map_err(|e| HandlerError::new("io_error", e.to_string()))?
+        .join(name);
+    let required = child.map_or_else(|| dir.clone(), |child| dir.join(child));
+    fs::create_dir_all(required)
+        .map_err(|e| HandlerError::new("io_error", format!("failed creating upload dir: {e}")))?;
+    Ok(dir)
+}
+
 fn writable_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     tempfile::Builder::new()

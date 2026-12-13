@@ -191,14 +191,7 @@ fn line_count(text: &str) -> usize {
 }
 
 fn clip(mut text: String, cap: usize) -> String {
-    if text.len() <= cap {
-        return text;
-    }
-    let mut end = cap;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
+    text.truncate(text.floor_char_boundary(cap));
     text
 }
 
@@ -241,100 +234,17 @@ fn parse_range(
     Ok(Some((start, end)))
 }
 
-fn scan_utf8(
-    path: &Path,
-    start: usize,
-    end: Option<usize>,
-    cap: usize,
-) -> Result<(String, usize, bool, bool, usize), HandlerError> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| HandlerError::new("io_error", format!("failed to read file: {e}")))?;
-    let mut buf = [0_u8; 16 * 1024];
-    let mut out = Vec::with_capacity(cap.min(64 * 1024));
-    let mut line = 1_usize;
-    let mut last_selected = start.saturating_sub(1);
-    let mut saw_any = false;
-    let mut last_was_newline = false;
-    let mut truncated = false;
-    let mut stopped_early = false;
+type ScanResult = (String, usize, bool, bool, usize);
 
-    'outer: loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| HandlerError::new("io_error", format!("failed to read file: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        for &byte in &buf[..n] {
-            saw_any = true;
-            last_was_newline = byte == b'\n';
-            let selected = line >= start && end.is_none_or(|last| line <= last);
+const SCAN_SAW_ANY: u8 = 1 << 0;
+const SCAN_LAST_NEWLINE: u8 = 1 << 1;
+const SCAN_TRUNCATED: u8 = 1 << 2;
+const SCAN_STOPPED_EARLY: u8 = 1 << 3;
 
-            if byte == b'\n' {
-                if selected {
-                    last_selected = line;
-                    let next_line = line.saturating_add(1);
-                    let next_selected =
-                        next_line >= start && end.is_none_or(|last| next_line <= last);
-                    if next_selected {
-                        if out.len() >= cap {
-                            truncated = true;
-                            stopped_early = true;
-                            break 'outer;
-                        }
-                        out.push(b'\n');
-                    }
-                }
-                if end.is_some_and(|last| line >= last) {
-                    stopped_early = true;
-                    break 'outer;
-                }
-                line = line.saturating_add(1);
-                continue;
-            }
-
-            if selected {
-                last_selected = line;
-                if out.len() >= cap {
-                    truncated = true;
-                    stopped_early = true;
-                    break 'outer;
-                }
-                out.push(byte);
-            }
-        }
-    }
-
-    let total_lines = if !saw_any {
-        0
-    } else if stopped_early {
-        line
-    } else if last_was_newline {
-        line.saturating_sub(1)
-    } else {
-        line
-    };
-    let mut content = String::from_utf8_lossy(&out).into_owned();
-    let before = content.len();
-    content = clip(content, cap);
-    truncated |= content.len() < before;
-    Ok((
-        content,
-        total_lines,
-        !stopped_early,
-        truncated,
-        last_selected,
-    ))
-}
-
-const UTF16_SAW_ANY: u8 = 1 << 0;
-const UTF16_LAST_NEWLINE: u8 = 1 << 1;
-const UTF16_TRUNCATED: u8 = 1 << 2;
-const UTF16_STOPPED_EARLY: u8 = 1 << 3;
-const UTF16_FIRST_UNIT: u8 = 1 << 4;
-
-struct Utf16ScanState {
-    units: Vec<u16>,
+/// Shared line selection and bounded capture for ASCII-compatible code units.
+/// Decoding and the UTF-16 BOM belong to the encoding adapters, not this state.
+struct LineScan<Unit> {
+    units: Vec<Unit>,
     start: usize,
     end: Option<usize>,
     cap: usize,
@@ -343,7 +253,7 @@ struct Utf16ScanState {
     flags: u8,
 }
 
-impl Utf16ScanState {
+impl<Unit: Copy + Eq + From<u8>> LineScan<Unit> {
     fn new(start: usize, end: Option<usize>, cap: usize) -> Self {
         Self {
             units: Vec::with_capacity(cap.min(64 * 1024)),
@@ -352,7 +262,7 @@ impl Utf16ScanState {
             cap,
             line: 1,
             last_selected: start.saturating_sub(1),
-            flags: UTF16_FIRST_UNIT,
+            flags: 0,
         }
     }
 
@@ -368,72 +278,93 @@ impl Utf16ScanState {
         }
     }
 
-    fn push_unit(&mut self, unit: u16) -> bool {
-        if self.flag(UTF16_FIRST_UNIT) && unit == 0xfeff {
-            self.set_flag(UTF16_FIRST_UNIT, false);
-            return false;
-        }
-        self.set_flag(UTF16_FIRST_UNIT, false);
-        self.set_flag(UTF16_SAW_ANY, true);
-        self.set_flag(UTF16_LAST_NEWLINE, unit == 0x000a);
-        let selected = self.line >= self.start && self.end.is_none_or(|last| self.line <= last);
-
-        if unit == 0x000a {
-            if selected {
-                self.last_selected = self.line;
-                let next = self.line.saturating_add(1);
-                let next_selected = next >= self.start && self.end.is_none_or(|last| next <= last);
-                if next_selected {
-                    if self.units.len() >= self.cap {
-                        self.set_flag(UTF16_TRUNCATED, true);
-                        self.set_flag(UTF16_STOPPED_EARLY, true);
-                        return true;
-                    }
-                    self.units.push(0x000a);
-                }
-            }
-            if self.end.is_some_and(|last| self.line >= last) {
-                self.set_flag(UTF16_STOPPED_EARLY, true);
-                return true;
-            }
-            self.line = self.line.saturating_add(1);
-        } else if selected {
-            self.last_selected = self.line;
-            if self.units.len() >= self.cap {
-                self.set_flag(UTF16_TRUNCATED, true);
-                self.set_flag(UTF16_STOPPED_EARLY, true);
-                return true;
-            }
-            self.units.push(unit);
-        }
-        false
+    fn selected(&self, line: usize) -> bool {
+        line >= self.start && self.end.is_none_or(|last| line <= last)
     }
 
-    fn finish(mut self) -> (String, usize, bool, bool, usize) {
-        let stopped_early = self.flag(UTF16_STOPPED_EARLY);
-        let total_lines = if !self.flag(UTF16_SAW_ANY) {
+    fn push_selected(&mut self, unit: Unit) -> bool {
+        if self.units.len() >= self.cap {
+            self.flags |= SCAN_TRUNCATED | SCAN_STOPPED_EARLY;
+            true
+        } else {
+            self.units.push(unit);
+            false
+        }
+    }
+
+    fn push_unit(&mut self, unit: Unit) -> bool {
+        let newline = unit == Unit::from(b'\n');
+        self.set_flag(SCAN_SAW_ANY, true);
+        self.set_flag(SCAN_LAST_NEWLINE, newline);
+        let selected = self.selected(self.line);
+        if selected {
+            self.last_selected = self.line;
+        }
+
+        if newline {
+            let next = self.line.saturating_add(1);
+            if selected && self.selected(next) && self.push_selected(unit) {
+                return true;
+            }
+            if self.end.is_some_and(|last| self.line >= last) {
+                self.set_flag(SCAN_STOPPED_EARLY, true);
+                return true;
+            }
+            self.line = next;
+            false
+        } else {
+            selected && self.push_selected(unit)
+        }
+    }
+
+    fn finish(self, decode: impl FnOnce(&[Unit]) -> String) -> ScanResult {
+        let stopped_early = self.flag(SCAN_STOPPED_EARLY);
+        let total_lines = if !self.flag(SCAN_SAW_ANY) {
             0
         } else if stopped_early {
             self.line
-        } else if self.flag(UTF16_LAST_NEWLINE) {
+        } else if self.flag(SCAN_LAST_NEWLINE) {
             self.line.saturating_sub(1)
         } else {
             self.line
         };
-        let mut content = String::from_utf16_lossy(&self.units);
+        let content = decode(&self.units);
         let before = content.len();
-        content = clip(content, self.cap);
-        if content.len() < before {
-            self.set_flag(UTF16_TRUNCATED, true);
-        }
+        let content = clip(content, self.cap);
+        let truncated = self.flag(SCAN_TRUNCATED) || content.len() < before;
         (
             content,
             total_lines,
             !stopped_early,
-            self.flag(UTF16_TRUNCATED),
+            truncated,
             self.last_selected,
         )
     }
+}
+
+fn scan_chunks(path: &Path, mut consume: impl FnMut(&[u8]) -> bool) -> Result<(), HandlerError> {
+    let read_error = |e| HandlerError::new("io_error", format!("failed to read file: {e}"));
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(read_error)?;
+        if n == 0 || consume(&buf[..n]) {
+            return Ok(());
+        }
+    }
+}
+
+fn scan_utf8(
+    path: &Path,
+    start: usize,
+    end: Option<usize>,
+    cap: usize,
+) -> Result<ScanResult, HandlerError> {
+    let mut state = LineScan::new(start, end, cap);
+    scan_chunks(path, |chunk| {
+        chunk.iter().copied().any(|unit| state.push_unit(unit))
+    })?;
+    Ok(state.finish(|units| String::from_utf8_lossy(units).into_owned()))
 }
 
 const fn utf16_unit(pair: [u8; 2], little_endian: bool) -> u16 {
@@ -450,39 +381,32 @@ fn scan_utf16(
     end: Option<usize>,
     cap: usize,
     little_endian: bool,
-) -> Result<(String, usize, bool, bool, usize), HandlerError> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| HandlerError::new("io_error", format!("failed to read file: {e}")))?;
-    let mut buf = [0_u8; 16 * 1024];
+) -> Result<ScanResult, HandlerError> {
     let mut carry: Option<u8> = None;
-    let mut state = Utf16ScanState::new(start, end, cap);
-
-    'outer: loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| HandlerError::new("io_error", format!("failed to read file: {e}")))?;
-        if n == 0 {
-            break;
+    let mut first_unit = true;
+    let mut state = LineScan::new(start, end, cap);
+    let mut consume_unit = |pair| {
+        let unit = utf16_unit(pair, little_endian);
+        if std::mem::take(&mut first_unit) && unit == 0xfeff {
+            false
+        } else {
+            state.push_unit(unit)
         }
-        let mut index = 0;
-        if let Some(first) = carry.take() {
-            index = 1;
-            if state.push_unit(utf16_unit([first, buf[0]], little_endian)) {
-                break 'outer;
+    };
+    scan_chunks(path, |mut chunk| {
+        if let Some(first) = carry.take()
+            && let Some((&second, remaining)) = chunk.split_first()
+        {
+            chunk = remaining;
+            if consume_unit([first, second]) {
+                return true;
             }
         }
-        while index + 1 < n {
-            let pair = [buf[index], buf[index + 1]];
-            index += 2;
-            if state.push_unit(utf16_unit(pair, little_endian)) {
-                break 'outer;
-            }
-        }
-        if index < n {
-            carry = Some(buf[index]);
-        }
-    }
-    Ok(state.finish())
+        let (pairs, remainder) = chunk.as_chunks::<2>();
+        carry = remainder.first().copied();
+        pairs.iter().copied().any(&mut consume_unit)
+    })?;
+    Ok(state.finish(String::from_utf16_lossy))
 }
 
 /// # Errors
@@ -1295,6 +1219,40 @@ pub(crate) fn search_until(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_range_and_cap_agree_across_utf8_and_utf16() -> crate::test_support::TestResult {
+        use crate::test_support::TestValue as _;
+        let root = tempfile::tempdir().test_value()?;
+        for text in ["", "a", "a\n", "\n", "a\nbb\nccc", "a\nbb\nccc\n"] {
+            let utf8 = root.path().join("utf8.txt");
+            std::fs::write(&utf8, text).test_value()?;
+            for little in [false, true] {
+                let utf16 = root.path().join("utf16.txt");
+                let bytes = std::iter::once(0xfeff_u16)
+                    .chain(text.encode_utf16())
+                    .flat_map(|unit| {
+                        if little {
+                            unit.to_le_bytes()
+                        } else {
+                            unit.to_be_bytes()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                std::fs::write(&utf16, bytes).test_value()?;
+                for (start, end) in [(1, None), (1, Some(1)), (2, Some(3)), (4, None)] {
+                    for cap in [0, 1, 2, 4, 1024] {
+                        assert_eq!(
+                            super::scan_utf8(&utf8, start, end, cap).test_value()?,
+                            super::scan_utf16(&utf16, start, end, cap, little).test_value()?,
+                            "text={text:?}, range={start}..={end:?}, cap={cap}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     use super::*;
     use crate::policy::{FileAccess, FileOpsPath};
     use crate::test_support::{TestError as _, TestResult, TestValue as _};

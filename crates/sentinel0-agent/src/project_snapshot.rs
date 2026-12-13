@@ -1,10 +1,6 @@
 use crate::{
-    git_common::{git_argv, git_env},
     handler_error::{HandlerError, HandlerResult, require_str},
     policy::Policy,
-    process_runner::{
-        ProcessFailure, ProcessGroupKill, ProcessOutcome, RunOptions, run_argv_with_limits,
-    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -18,95 +14,13 @@ const MAX_TOP_DIRS: usize = 40;
 const MAX_EXTENSIONS: usize = 40;
 const MAX_RECENT_COMMITS: usize = 10;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_GIT_STDOUT: usize = 32 * 1024 * 1024;
-const MAX_GIT_STDERR: usize = 1024 * 1024;
-
-fn git_process_failure(failure: ProcessFailure) -> HandlerError {
-    match failure {
-        ProcessFailure::Setup(error) => error,
-        ProcessFailure::Spawn(error) => HandlerError::new("git_failed", error.to_string()),
-        ProcessFailure::Capture {
-            error,
-            cleanup_error,
-        } => {
-            let mut details = Map::new();
-            if let Some(error) = cleanup_error {
-                details.insert("cleanup_error".into(), Value::String(error));
-            }
-            HandlerError::with_details(
-                "git_failed",
-                format!("git output capture failed: {error}"),
-                details,
-            )
-        }
-    }
-}
 
 async fn run_git(
     policy: &Policy,
     root: &Path,
     arguments: &[&str],
 ) -> Result<(i32, Vec<u8>, Vec<u8>), HandlerError> {
-    let command = git_argv(policy, root, arguments.iter().copied());
-    let env = git_env();
-    let outcome = run_argv_with_limits(
-        policy,
-        &command,
-        GIT_TIMEOUT,
-        RunOptions {
-            cwd: None,
-            env: Some(&env),
-            sanitize_bash_startup: false,
-            stdin: None,
-            stdout_limit: MAX_GIT_STDOUT,
-            stderr_limit: MAX_GIT_STDERR,
-            killer: ProcessGroupKill::Direct,
-        },
-    )
-    .await
-    .map_err(git_process_failure)?;
-
-    let captured = match outcome {
-        ProcessOutcome::Completed { captured, .. } => captured,
-        ProcessOutcome::TimedOut {
-            captured,
-            cleanup_error,
-            ..
-        } => {
-            let mut details = Map::new();
-            if captured.left_running {
-                details.insert("left_running".into(), Value::Bool(true));
-            }
-            if let Some(error) = cleanup_error {
-                details.insert("cleanup_error".into(), Value::String(error));
-            }
-            return Err(HandlerError::with_details(
-                "git_timeout",
-                "git command timed out",
-                details,
-            ));
-        }
-    };
-
-    if captured.stdout.truncated() {
-        return Err(HandlerError::with_details(
-            "git_output_too_large",
-            format!(
-                "git {} output exceeded capture ceiling",
-                arguments.first().unwrap_or(&"?")
-            ),
-            Map::from_iter([(
-                "stdout_bytes".into(),
-                Value::from(captured.stdout.total_bytes()),
-            )]),
-        ));
-    }
-
-    Ok((
-        captured.status.code().unwrap_or(-1),
-        captured.stdout.rendered(),
-        captured.stderr.rendered(),
-    ))
+    crate::git_common::run_git(policy, root, arguments, None, GIT_TIMEOUT).await
 }
 
 fn require_git_success(operation: &str, rc: i32, stderr: &[u8]) -> Result<(), HandlerError> {
@@ -239,22 +153,6 @@ fn parse_status(raw: &[u8]) -> Map<String, Value> {
     ])
 }
 
-fn sum_numstat(raw: &[u8]) -> (u64, u64, u64) {
-    let mut files = 0_u64;
-    let mut ins = 0_u64;
-    let mut dels = 0_u64;
-    for token in raw.split(|byte| *byte == 0) {
-        let line = String::from_utf8_lossy(token);
-        let fields = line.split('\t').collect::<Vec<_>>();
-        if fields.len() >= 2 {
-            files += 1;
-            ins += fields[0].parse().unwrap_or(0);
-            dels += fields[1].parse().unwrap_or(0);
-        }
-    }
-    (files, ins, dels)
-}
-
 fn parse_recent_commits(raw: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(raw)
         .lines()
@@ -296,8 +194,8 @@ async fn git_snapshot(
     )
     .await?;
     require_git_success("diff --cached --numstat", staged_rc, &staged_err)?;
-    let (_, ui, ud) = sum_numstat(&unstaged_raw);
-    let (_, si, sd) = sum_numstat(&staged_raw);
+    let (_, ui, ud) = crate::git_common::parse_numstat(&unstaged_raw);
+    let (_, si, sd) = crate::git_common::parse_numstat(&staged_raw);
 
     let (files_rc, files_raw, files_err) = run_git(policy, root, &["ls-files", "-z"]).await?;
     require_git_success("ls-files", files_rc, &files_err)?;
