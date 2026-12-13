@@ -74,6 +74,68 @@ pub async fn run_argv(
     }
 }
 
+// Keep the checked shell source intact: authorization still applies to the
+// original command and arguments. Bash functions also cover subshells and
+// command substitutions without rewriting quoted data, expansions or redirects.
+// This is an unattended-execution convention, not a sandbox for arbitrary code.
+fn unattended_shell(policy: &Policy, command: &str) -> Result<String, HandlerError> {
+    let analysis = crate::segment::analyze(command).ok();
+    #[cfg(unix)]
+    let mut helpers =
+        std::collections::BTreeMap::from([("sudo", "-n"), ("systemctl", "--no-ask-password")]);
+    if let Some(analysis) = &analysis {
+        for (program, arguments) in analysis.invocations() {
+            let Some(flag) = policy.tooling.unattended_flag(program)? else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                // Bash accepts literal function names containing path separators,
+                // but not whitespace or shell syntax. Never interpolate unchecked
+                // names into the generated prologue.
+                if !program.starts_with('-')
+                    && program
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+                {
+                    helpers.insert(program, flag);
+                } else if !arguments.first().is_some_and(|argument| {
+                    argument == flag || (flag == "-n" && argument == "--non-interactive")
+                }) {
+                    return Err(HandlerError::new(
+                        "interactive_elevation_not_supported",
+                        format!("invoke {program:?} with {flag} as the first option"),
+                    ));
+                }
+            }
+            #[cfg(windows)]
+            let _ = (flag, arguments);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        let mut source = String::new();
+        for (program, flag) in helpers {
+            // `command` bypasses the function itself and preserves ordinary PATH
+            // resolution for bare names. The first flag guarantees no prompting.
+            let pattern = if flag == "-n" {
+                "-n|--non-interactive"
+            } else {
+                flag
+            };
+            let _ = writeln!(
+                source,
+                "function {program} {{ case \"${{1-}}\" in {pattern}) command {program} \"$@\" ;; *) command {program} {flag} \"$@\" ;; esac; }}"
+            );
+        }
+        source.push_str(command);
+        Ok(source)
+    }
+    #[cfg(windows)]
+    Ok(command.to_owned())
+}
+
 /// # Errors
 /// Returns an error when the shell command is invalid, disallowed, or execution fails.
 pub async fn run_shell(
@@ -83,13 +145,14 @@ pub async fn run_shell(
     cwd: Option<&str>,
     env: Option<&Map<String, Value>>,
 ) -> HandlerResult {
+    let command = unattended_shell(policy, command)?;
     #[cfg(unix)]
     let argv = [
         policy.tooling.command("bash").display().to_string(),
         "--noprofile".into(),
         "--norc".into(),
         "-c".into(),
-        command.into(),
+        command,
     ];
     #[cfg(windows)]
     let argv = [
@@ -97,7 +160,7 @@ pub async fn run_shell(
         "/D".into(),
         "/S".into(),
         "/C".into(),
-        command.into(),
+        command,
     ];
     #[cfg(unix)]
     let outcome = process_runner::run_bash_argv(
@@ -163,6 +226,113 @@ mod tests {
     use crate::test_support::{TestResult, TestValue as _};
 
     const SUCCESS_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unattended_elevation_is_enforced_for_shell_and_native_argv() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().test_value()?;
+        let sudo = dir.path().join("sudo");
+        let systemctl = dir.path().join("systemctl");
+        // Model passwordless authorization and password-required rejection without
+        // ever starting a real authentication agent or touching system services.
+        std::fs::write(
+            &sudo,
+            r#"#!/bin/sh
+case "$1" in -n|--non-interactive) shift ;; *) echo PROMPT; exit 99 ;; esac
+case "$1" in allowed) printf 'allowed:%s' "$2" ;; *) echo 'password required'; exit 1 ;; esac
+"#,
+        )
+        .test_value()?;
+        std::fs::write(
+            &systemctl,
+            r#"#!/bin/sh
+case "$1" in --no-ask-password) shift ;; *) echo PROMPT; exit 99 ;; esac
+printf '%s' "$*"
+"#,
+        )
+        .test_value()?;
+        for path in [&sudo, &systemctl] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).test_value()?;
+        }
+        let mut policy = Policy::default();
+        policy
+            .tooling
+            .search_path
+            .insert(0, dir.path().to_path_buf());
+        for command in [
+            "sudo allowed 'value with spaces'".to_owned(),
+            "sudo -n allowed 'value with spaces'".to_owned(),
+            format!("{} allowed 'value with spaces'", sudo.display()),
+            "printf '%s' \"$(sudo allowed 'value with spaces')\"".to_owned(),
+        ] {
+            let result = run_shell(&policy, &command, SUCCESS_TEST_TIMEOUT, None, None)
+                .await
+                .test_value()?;
+            assert_eq!(result["returncode"], 0, "{command}: {result:?}");
+            assert_eq!(result["output"], "allowed:value with spaces");
+        }
+        let denied = run_shell(&policy, "sudo denied", SUCCESS_TEST_TIMEOUT, None, None)
+            .await
+            .test_value()?;
+        assert_eq!(denied["returncode"], 1);
+        assert_eq!(denied["output"], "password required");
+        let native = run_argv(
+            &policy,
+            &[sudo.display().to_string(), "denied".into()],
+            SUCCESS_TEST_TIMEOUT,
+            None,
+            None,
+        )
+        .await
+        .test_value()?;
+        assert_eq!(native["returncode"], 1);
+        assert_eq!(native["output"], "password required");
+        for native in [false, true] {
+            let result = if native {
+                run_argv(
+                    &policy,
+                    &[
+                        systemctl.display().to_string(),
+                        "restart".into(),
+                        "test.service".into(),
+                    ],
+                    SUCCESS_TEST_TIMEOUT,
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                run_shell(
+                    &policy,
+                    "systemctl restart test.service",
+                    SUCCESS_TEST_TIMEOUT,
+                    None,
+                    None,
+                )
+                .await
+            }
+            .test_value()?;
+            assert_eq!(result["returncode"], 0);
+            assert_eq!(result["output"], "restart test.service");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_elevation_is_rejected_before_spawn() -> TestResult {
+        let result = run_shell(
+            &Policy::default(),
+            "sudo.exe whoami",
+            SUCCESS_TEST_TIMEOUT,
+            None,
+            None,
+        )
+        .await;
+        let error = result.err().test_value()?;
+        assert_eq!(error.code, "interactive_elevation_not_supported");
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

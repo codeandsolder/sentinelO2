@@ -51,19 +51,18 @@ pub struct Analysis {
 }
 
 impl CommandInfo {
-    #[must_use]
+    #[must_use = "the result identifies assignment-bearing commands"]
     pub const fn has_assignment(&self) -> bool {
         self.assignment_kind.any()
     }
 }
 
 impl Analysis {
-    #[must_use]
+    #[must_use = "the returned commands describe the parsed shell source"]
     pub fn commands(&self) -> &[CommandInfo] {
         &self.commands
     }
 
-    #[must_use]
     pub fn invocations(&self) -> impl Iterator<Item = (&str, &[String])> {
         self.commands
             .iter()

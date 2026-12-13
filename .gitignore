@@ -3,3 +3,14 @@
 # Python CI/tooling caches
 __pycache__/
 *.py[cod]
+
+# Hub local runtime / Worker deployment output
+/build/
+.env
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.wrangler/
+.dev.vars
+/.e2e/
+/.wrangler-dry/

@@ -23,6 +23,10 @@ tooling:
 
 Host-wide installation layout is intentionally outside this repository: SentinelO2 consumes configured/global tools but does not rearrange machine Rust, uv, sccache, or filesystem mounts.
 
+## Unattended privilege escalation
+
+The agent never requests an interactive sudo password for its own operations. Native Unix sudo invocations use `-n`, and native systemctl invocations use `--no-ask-password`. Direct shell invocations of these helpers are made noninteractive as well; the leading no-prompt option is transparent to the exec allowlist, so an authorization such as `sudo cat` covers both `sudo cat ...` and `sudo -n cat ...`, without authorizing unrelated commands or target users. A missing command-specific sudoers grant causes the operation to fail immediately rather than opening an authentication dialog. Windows sudo/UAC is not supported by the unattended agent. Arbitrary scripts and subprocesses remain responsible for their own noninteractive behavior; use the structured `sudo=true` option rather than prompting inside a script.
+
 ## Python script runtime and SSH targets
 
 Python `script_run` stages a small `sentinelx_runtime.py` module beside the ephemeral script. It is versioned with the agent and disappears with the script workdir, so callers do not need to install or manage a helper package.
@@ -66,3 +70,5 @@ The optional `sentinel0-command-allowlist` crate provides the existing whole-wor
 For a custom Rust integration, implement `sentinel0_command_policy::CommandPolicy` (or use its re-export from `sentinel0_agent`) and assign `Policy::command_policy = Some(Arc::new(MyPolicy))` before constructing `CoreDispatcher`. The interface receives decoded shell source, returns a structured rejection, and reports the active module name and description. No built-in allowlist dependency is needed. The optional `shell-analysis` feature exposes the existing limited shell analyzer for consumers that need it; it does not execute or sandbox commands.
 
 The `capabilities` response reports `exec_mode`, `command_policy_active`, and `builtin_command_allowlist_available`. The old list-related fields describe only an active policy that exposes a list. A custom filter can omit those details.
+
+When the optional built-in allowlist is enabled, the agent supplies a comparison normalizer that ignores only the leading unattended option for sudo/systemctl (including configured executable overrides). The generic command-policy interface still receives the original source, and other elevation options remain significant.

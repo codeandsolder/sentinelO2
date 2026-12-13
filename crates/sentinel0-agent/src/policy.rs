@@ -551,6 +551,7 @@ fn configured_command_policy(
     strict: bool,
     enforce: Option<bool>,
     entries: Option<Vec<String>>,
+    tooling: &Tooling,
 ) -> Result<Option<Arc<dyn CommandPolicy>>, PolicyError> {
     let explicit = mode.map(|value| value.trim().to_ascii_lowercase());
     let mode = explicit.as_deref().unwrap_or({
@@ -569,13 +570,17 @@ fn configured_command_policy(
         "allowlist" | "strict" => {
             #[cfg(feature = "command-allowlist")]
             {
-                Ok(Some(Arc::new(sentinel0_command_allowlist::Allowlist::new(
-                    entries.unwrap_or_default(),
-                    mode == "strict",
-                ))))
+                Ok(Some(Arc::new(
+                    sentinel0_command_allowlist::Allowlist::new(
+                        entries.unwrap_or_default(),
+                        mode == "strict",
+                    )
+                    .with_normalizer(Arc::new(tooling.clone())),
+                )))
             }
             #[cfg(not(feature = "command-allowlist"))]
             {
+                let _ = tooling;
                 Err(PolicyError::InvalidValue {
                     field: "exec_mode",
                     message: format!(
@@ -674,6 +679,7 @@ impl Policy {
             exec_strict,
             exec.enforce_allowlist,
             allowed_commands,
+            &tooling,
         )?;
 
         let policy = Self {
@@ -706,14 +712,14 @@ impl Policy {
         Ok(policy)
     }
 
-    #[must_use]
+    #[must_use = "the value describes the active command policy"]
     pub fn exec_mode(&self) -> &str {
         self.command_policy
             .as_ref()
             .map_or("unrestricted", |policy| policy.name())
     }
 
-    #[must_use]
+    #[must_use = "the returned entries describe the configured command filter"]
     pub fn allowed_commands(&self) -> &[String] {
         self.command_policy
             .as_ref()
@@ -721,14 +727,14 @@ impl Policy {
             .unwrap_or_default()
     }
 
-    #[must_use]
+    #[must_use = "the result indicates whether the active policy exposes an allowlist"]
     pub fn exec_enforce_allowlist(&self) -> bool {
         self.command_policy
             .as_ref()
             .is_some_and(|policy| policy.allowed_commands().is_some())
     }
 
-    #[must_use]
+    #[must_use = "the result indicates whether strict shell checks are configured"]
     pub fn exec_strict(&self) -> bool {
         self.command_policy
             .as_ref()
@@ -815,6 +821,37 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "command-allowlist"))]
+    #[test]
+    fn unattended_flags_do_not_change_command_authorization() -> TestResult {
+        let policy = parse(
+            "allowed_commands: ['sudo cat', '/usr/bin/sudo -n grep', 'systemctl status', '/usr/local/bin/elevate cat']\ntooling:\n  executables:\n    sudo: /usr/local/bin/elevate",
+        )?;
+        let filter = policy.command_policy.as_ref().test_value()?;
+        for command in [
+            "sudo cat /etc/hostname",
+            "sudo -n cat /etc/hostname",
+            "sudo --non-interactive cat /etc/hostname",
+            "/usr/bin/sudo grep x y",
+            "/usr/bin/sudo -n grep x y",
+            "systemctl --no-ask-password status foo",
+            "/usr/local/bin/elevate -n cat /etc/hostname",
+        ] {
+            assert!(filter.check(command).is_ok(), "{command}");
+        }
+        for command in [
+            "sudo -n bash",
+            "sudo -n -u root cat /etc/hostname",
+            "sudo catfish",
+            "/usr/bin/sudo -n cat",
+            "systemctl --no-ask-password restart foo",
+            "/usr/local/bin/elevate -u root cat /etc/hostname",
+        ] {
+            assert!(filter.check(command).is_err(), "{command}");
+        }
+        Ok(())
+    }
+
     use super::*;
     use crate::test_support::{TestResult, TestValue as _};
     use tempfile::tempdir;

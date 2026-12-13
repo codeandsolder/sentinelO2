@@ -13,7 +13,7 @@ pub struct Rejection {
     pub configuration_hint: Option<String>,
 }
 impl Rejection {
-    #[must_use]
+    #[must_use = "the returned rejection describes the policy decision"]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -21,13 +21,13 @@ impl Rejection {
             configuration_hint: None,
         }
     }
-    #[must_use]
+    #[must_use = "the returned rejection includes the supplied diagnostic"]
     pub fn detail(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.details.insert(key.into(), value.into());
         self
     }
 
-    #[must_use]
+    #[must_use = "the returned rejection includes the configuration hint"]
     pub fn configuration_hint(mut self, hint: impl Into<String>) -> Self {
         self.configuration_hint = Some(hint.into());
         self

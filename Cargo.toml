@@ -6,15 +6,27 @@ members = [
   "crates/sentinel0-command-policy",
   "crates/sentinel0-command-allowlist",
   "crates/sentinel0-transport",
+  "crates/sentinel0-hub-core",
+  "crates/sentinel0-hub-native",
+  "crates/sentinel0-hub-worker",
   "tools/upstream-parity",
 ]
 
 [workspace.package]
+version = "0.1.0"
+repository = "https://github.com/codeandsolder/sentinelO2"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "ws", "tracing", "tower-log"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+uuid = { version = "1.23.0", features = ["serde", "v7"] }
+futures-channel = "0.3.34"
+worker = "0.9.0"
+tower = { version = "0.5.3", features = ["util"] }
+sentinel0-proto = { path = "crates/sentinel0-proto" }
 atomic-write-file = { version = "0.3.1", features = ["unnamed-tmpfile"] }
 base64 = "0.23.1"
 bytes = "1.12.0"
@@ -47,7 +59,7 @@ thiserror = "2.0.20"
 tar = "0.4.46"
 tempfile = "3.27.0"
 toml = "1.1.6"
-tracing = "0.1.44"
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "process", "signal", "io-util", "io-std", "fs"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
@@ -73,3 +85,6 @@ style = "warn"
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast.git", rev = "1ec3a5612ee28803a7756fa52bd013389507a2db" }
 
 atomic-write-file = { git = "https://github.com/codeandsolder/cargo-patches.git", rev = "16fe1e7a283c1461ca597e2cc336573815ee6e5c" }
+
+worker = { git = "https://github.com/codeandsolder/cargo-patches.git", rev = "013043a6823c66a0f4e4c72059750d1543a7d4e3" }
+axum = { git = "https://github.com/codeandsolder/cargo-patches.git", rev = "431662f5e38c95ac118f9895a0e8f48f3245de8e" }

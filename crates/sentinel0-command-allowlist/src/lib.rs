@@ -5,14 +5,22 @@ use sentinel0_command_policy::{
     shell::{Analysis, analyze},
 };
 use serde_json::Value;
+use std::{borrow::Cow, fmt::Debug, sync::Arc};
+
+/// Optional normalization for comparing an already parsed shell segment
+/// with an allowlist entry. Execution and shell analysis are unchanged.
+pub trait CommandNormalizer: Debug + Send + Sync {
+    fn normalize<'a>(&self, command: &'a str) -> Cow<'a, str>;
+}
 
 #[derive(Debug, Clone)]
 pub struct Allowlist {
     commands: Vec<String>,
     strict: bool,
+    normalizer: Option<Arc<dyn CommandNormalizer>>,
 }
 impl Allowlist {
-    #[must_use]
+    #[must_use = "the returned filter contains the configured admission policy"]
     pub fn new(commands: Vec<String>, strict: bool) -> Self {
         Self {
             commands: commands
@@ -20,7 +28,15 @@ impl Allowlist {
                 .filter(|entry| !entry.trim().is_empty())
                 .collect(),
             strict,
+            normalizer: None,
         }
+    }
+
+    /// Compare entries and parsed segments using caller-defined normalization.
+    #[must_use = "the returned filter contains the normalization configuration"]
+    pub fn with_normalizer(mut self, normalizer: Arc<dyn CommandNormalizer>) -> Self {
+        self.normalizer = Some(normalizer);
+        self
     }
 }
 impl CommandPolicy for Allowlist {
@@ -84,7 +100,9 @@ impl CommandPolicy for Allowlist {
                 .detail("redirection", redirection.as_str()));
             }
         }
-        if let Some(offending) = first_unauthorised(&self.commands, &analysis, !self.strict) {
+        if let Some(offending) = first_unauthorised(&analysis, !self.strict, |segment| {
+            matches_entry(&self.commands, segment, self.normalizer.as_deref())
+        }) {
             let prefix = if self.strict {
                 "strict exec segment"
             } else {
@@ -261,15 +279,26 @@ fn control_character(command: &str) -> Option<char> {
         .find(|ch| ((*ch as u32) < 32 && *ch != '\t') || *ch as u32 == 127)
 }
 
-fn matches_entry(allowed: &[String], command: &str) -> bool {
-    let command = command.trim();
+fn normalized<'a>(normalizer: Option<&dyn CommandNormalizer>, command: &'a str) -> Cow<'a, str> {
+    match normalizer {
+        Some(normalizer) => normalizer.normalize(command.trim()),
+        None => Cow::Borrowed(command.trim()),
+    }
+}
+
+fn matches_entry(
+    allowed: &[String],
+    command: &str,
+    normalizer: Option<&dyn CommandNormalizer>,
+) -> bool {
+    let command = normalized(normalizer, command);
     !command.is_empty()
         && allowed.iter().any(|entry| {
-            let entry = entry.trim();
+            let entry = normalized(normalizer, entry);
             if entry.is_empty() {
                 return false;
             }
-            let Some(rest) = command.strip_prefix(entry) else {
+            let Some(rest) = command.strip_prefix(entry.as_ref()) else {
                 return false;
             };
             rest.is_empty()
@@ -277,7 +306,11 @@ fn matches_entry(allowed: &[String], command: &str) -> bool {
                 || rest.chars().next().is_some_and(char::is_whitespace)
         })
 }
-fn first_unauthorised(allowed: &[String], analysis: &Analysis, chain: bool) -> Option<String> {
+fn first_unauthorised(
+    analysis: &Analysis,
+    chain: bool,
+    matches: impl Fn(&str) -> bool,
+) -> Option<String> {
     for command in analysis.commands() {
         // Assignments can affect command resolution directly (PATH), alter what an
         // otherwise allowlisted executable loads (LD_PRELOAD, PYTHONPATH, ...), or
@@ -299,7 +332,7 @@ fn first_unauthorised(allowed: &[String], analysis: &Analysis, chain: bool) -> O
         {
             return Some(command.rendered.clone());
         }
-        if matches_entry(allowed, &command.rendered) {
+        if matches(&command.rendered) {
             continue;
         }
         if chain && SAFE_BUILTINS.contains(&name) {
@@ -330,13 +363,21 @@ mod tests {
         commands: &[String],
         command: &str,
     ) -> Result<Option<String>, UnparseableCommand> {
-        analyze(command).map(|analysis| first_unauthorised(commands, &analysis, true))
+        analyze(command).map(|analysis| {
+            first_unauthorised(&analysis, true, |segment| {
+                matches_entry(commands, segment, None)
+            })
+        })
     }
     fn unauthorised_segment(
         commands: &[String],
         command: &str,
     ) -> Result<Option<String>, UnparseableCommand> {
-        analyze(command).map(|analysis| first_unauthorised(commands, &analysis, false))
+        analyze(command).map(|analysis| {
+            first_unauthorised(&analysis, false, |segment| {
+                matches_entry(commands, segment, None)
+            })
+        })
     }
     #[test]
     fn public_policy_contract() {
