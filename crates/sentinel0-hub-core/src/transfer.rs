@@ -1,12 +1,324 @@
-//! Runtime-independent file-transfer protocol validation.
+//! Runtime-independent file-transfer protocol validation and orchestration.
 
-use sentinel0_proto::{Message, ResponseError, TRANSFER_CHUNK_BYTES, decode_binary_frame};
+use crate::{HostRegistry, HostResolutionError};
+use sentinel0_proto::{Message, Op, ResponseError, TRANSFER_CHUNK_BYTES, decode_binary_frame};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, fmt::Write as _, future::Future, time::Duration};
 use thiserror::Error;
 
 pub const HUB_TRANSFER_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(65);
 pub const TRANSFER_CHUNK_ACK_EVENT: &str = "transfer_chunk_ack";
+
+/// A request to transfer a regular file between two enrolled hosts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferFileRequest {
+    pub source_host_id: String,
+    pub source_path: String,
+    pub destination_host_id: String,
+    pub destination_path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub land_in_place: bool,
+    #[serde(default)]
+    pub opaque_ref: Option<String>,
+}
+
+/// The canonical host IDs selected from the current Hub registry.
+pub struct TransferRoute {
+    pub source: String,
+    pub destination: String,
+}
+
+impl TransferRoute {
+    /// Resolve live runtime connections for the selected route.
+    ///
+    /// # Errors
+    /// Returns an error if either connection is no longer available.
+    pub fn connections<T>(
+        &self,
+        lookup: impl Fn(&str) -> Option<T>,
+    ) -> Result<(T, T), TransferFailure> {
+        let source = lookup(&self.source).ok_or_else(|| {
+            TransferFailure::new(
+                502,
+                "agent_disconnected",
+                "source host has no active agent connection",
+            )
+        })?;
+        let destination = lookup(&self.destination).ok_or_else(|| {
+            TransferFailure::new(
+                502,
+                "agent_disconnected",
+                "destination host has no active agent connection",
+            )
+        })?;
+        Ok((source, destination))
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct TransferFailure {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl TransferFailure {
+    #[must_use = "the returned error describes the failed transfer operation"]
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    #[must_use = "the returned error maps the shared protocol failure to a transfer response"]
+    pub fn protocol(error: TransferProtocolError) -> Self {
+        match error {
+            TransferProtocolError::TooLarge(size) => Self::new(
+                413,
+                "file_too_large",
+                format!("source file is {size} bytes; Hub transfer limit is 512 MiB"),
+            ),
+            TransferProtocolError::AgentRejected(error) => Self::new(
+                400,
+                "agent_rejected",
+                format!("{}: {}", error.code, error.message),
+            ),
+            other => Self::new(502, "transfer_protocol_error", other.to_string()),
+        }
+    }
+
+    fn ack(error: TransferAckError) -> Self {
+        match error {
+            TransferAckError::Rejected(message) => {
+                Self::new(502, "destination_chunk_rejected", message)
+            }
+            other @ TransferAckError::IncorrectBytes { .. } => {
+                Self::new(502, "transfer_protocol_error", other.to_string())
+            }
+        }
+    }
+}
+
+impl TransferFileRequest {
+    /// Validate request-level metadata before accessing the runtime.
+    ///
+    /// # Errors
+    /// Returns an error when the trace correlation reference is too long.
+    pub fn validate(&self) -> Result<(), TransferFailure> {
+        if self
+            .opaque_ref
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 256)
+        {
+            return Err(TransferFailure::new(
+                400,
+                "invalid_opaque_ref",
+                "opaque_ref must be at most 256 characters",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve both endpoints from the same registry snapshot.
+    ///
+    /// # Errors
+    /// Returns an error when either endpoint cannot be selected, or both are the same host.
+    pub fn resolve_route(&self, registry: &HostRegistry) -> Result<TransferRoute, TransferFailure> {
+        let source = resolve_host(registry, &self.source_host_id)?;
+        let destination = resolve_host(registry, &self.destination_host_id)?;
+        if source == destination {
+            return Err(TransferFailure::new(
+                400,
+                "same_host",
+                "source and destination must be different hosts",
+            ));
+        }
+        Ok(TransferRoute {
+            source,
+            destination,
+        })
+    }
+}
+
+fn resolve_host(registry: &HostRegistry, selector: &str) -> Result<String, TransferFailure> {
+    registry
+        .resolve(Some(selector))
+        .map(|host| host.host_id.clone())
+        .map_err(|error| {
+            let (status, code) = match error {
+                HostResolutionError::NotFound(_) | HostResolutionError::NoEligibleHost => {
+                    (404, "agent_offline")
+                }
+                HostResolutionError::Ambiguous(_) | HostResolutionError::AmbiguousDefault => {
+                    (400, "ambiguous_host")
+                }
+                HostResolutionError::DefaultOffline(_) => (409, "default_host_offline"),
+            };
+            TransferFailure::new(status, code, error.to_string())
+        })
+}
+
+/// The correlated response awaited by a runtime adapter.
+#[derive(Clone, Copy)]
+pub enum TransferWait {
+    SourceBinary,
+    DestinationAck,
+    AgentResponse,
+}
+
+impl TransferWait {
+    const fn closed(self) -> &'static str {
+        match self {
+            Self::SourceBinary => "source binary transfer channel closed",
+            Self::DestinationAck => "destination transfer acknowledgement channel closed",
+            Self::AgentResponse => "agent response channel closed",
+        }
+    }
+
+    const fn deadline(self) -> &'static str {
+        match self {
+            Self::SourceBinary => "source binary chunk deadline exceeded",
+            Self::DestinationAck => "destination transfer acknowledgement deadline exceeded",
+            Self::AgentResponse => "agent transfer operation deadline exceeded",
+        }
+    }
+}
+
+/// Interpret a runtime's correlated receive result, removing abandoned
+/// waiters on both timeout and channel closure.
+///
+/// # Errors
+/// Returns the transfer's disconnected or timeout error when no reply arrives.
+pub async fn finish_transfer_wait<T, E>(
+    wait: impl Future<Output = Option<Result<T, E>>>,
+    remove_waiter: impl Future<Output = ()>,
+    kind: TransferWait,
+) -> Result<T, TransferFailure> {
+    let failure = match wait.await {
+        Some(Ok(reply)) => return Ok(reply),
+        Some(Err(_)) => TransferFailure::new(502, "agent_disconnected", kind.closed()),
+        None => TransferFailure::new(504, "timeout", kind.deadline()),
+    };
+    remove_waiter.await;
+    Err(failure)
+}
+
+#[derive(Clone, Copy)]
+pub enum TransferSide {
+    Source,
+    Destination,
+}
+
+/// Execute the protocol once, independently of the transport runtime.
+///
+/// The adapters own socket selection, correlated waiters, deadlines and logging;
+/// this engine owns operation order, validation, and source-session cleanup.
+/// At most one binary chunk is in flight.
+///
+/// # Errors
+/// Returns the first transport or protocol failure, after attempting to close
+/// the source export session after receiving an initialization response.
+pub async fn execute_transfer<RpcFuture, ReceiveFuture, ForwardFuture>(
+    request: &TransferFileRequest,
+    route: &TransferRoute,
+    transfer_id: &str,
+    rpc: impl Fn(TransferSide, Op, BTreeMap<String, Value>) -> RpcFuture,
+    receive: impl Fn(String, u32) -> ReceiveFuture,
+    forward: impl Fn(String, u32, Vec<u8>) -> ForwardFuture,
+    cleanup_failed: impl FnOnce(&TransferFailure),
+) -> Result<Value, TransferFailure>
+where
+    RpcFuture: Future<Output = Result<Message, TransferFailure>>,
+    ReceiveFuture: Future<Output = Result<(Vec<u8>, ExportChunkResult), TransferFailure>>,
+    ForwardFuture: Future<Output = Result<TransferChunkAck, TransferFailure>>,
+{
+    let init = rpc(
+        TransferSide::Source,
+        Op::FileExportInit,
+        export_init_payload(transfer_id, &request.source_path),
+    )
+    .await?;
+    let result = async {
+        let plan = parse_export_plan(&init, transfer_id).map_err(TransferFailure::protocol)?;
+        let destination_init = rpc(
+            TransferSide::Destination,
+            Op::UploadInit,
+            upload_init_payload(
+                &plan,
+                &request.destination_path,
+                request.overwrite,
+                request.land_in_place,
+            ),
+        )
+        .await?;
+        validate_upload_init(&destination_init, transfer_id).map_err(TransferFailure::protocol)?;
+
+        for ordinal in 0..plan.num_chunks {
+            let index = u32::try_from(ordinal).map_err(|_| {
+                TransferFailure::new(
+                    502,
+                    "transfer_protocol_error",
+                    "source chunk index exceeds protocol range",
+                )
+            })?;
+            let (binary, chunk) = receive(transfer_id.to_owned(), index).await?;
+            validate_export_chunk_binary(&binary, &plan, index, &chunk)
+                .map_err(TransferFailure::protocol)?;
+            let ack = forward(transfer_id.to_owned(), index, binary).await?;
+            validate_destination_chunk_ack(&ack, index, chunk.bytes)
+                .map_err(TransferFailure::ack)?;
+        }
+
+        let source_complete = rpc(
+            TransferSide::Source,
+            Op::FileExportComplete,
+            export_complete_payload(&plan),
+        )
+        .await?;
+        let digest =
+            parse_export_digest(&source_complete, &plan).map_err(TransferFailure::protocol)?;
+        let destination_complete = rpc(
+            TransferSide::Destination,
+            Op::UploadComplete,
+            upload_complete_payload(&plan, &digest),
+        )
+        .await?;
+        let upload = parse_upload_result(
+            &destination_complete,
+            transfer_id,
+            plan.size,
+            &digest.sha256,
+        )
+        .map_err(TransferFailure::protocol)?;
+        Ok(transfer_success_result(
+            &plan,
+            &route.source,
+            &route.destination,
+            &request.source_path,
+            &upload,
+        ))
+    }
+    .await;
+    if result.is_err()
+        && let Err(error) = rpc(
+            TransferSide::Source,
+            Op::FileExportComplete,
+            export_session_payload(transfer_id),
+        )
+        .await
+    {
+        cleanup_failed(&error);
+    }
+    result
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportPlan {
@@ -552,6 +864,55 @@ mod tests {
             result: Some(result),
             error: None,
         }
+    }
+
+    #[test]
+    fn transfer_route_rejects_aliases_of_same_host() -> Result<(), Box<dyn std::error::Error>> {
+        let registry = HostRegistry::from_records(
+            [crate::HostRecord {
+                host_id: "host-1".into(),
+                hostname: "machine".into(),
+                label: Some("alias".into()),
+                connected: true,
+                disabled: false,
+            }],
+            None,
+        );
+        let request: TransferFileRequest = serde_json::from_value(json!({
+            "source_host_id": "host-1",
+            "source_path": "/source",
+            "destination_host_id": "alias",
+            "destination_path": "/destination"
+        }))?;
+        let error = request
+            .resolve_route(&registry)
+            .err()
+            .ok_or("expected same-host rejection")?;
+        assert_eq!(error.code, "same_host");
+        assert_eq!(error.status, 400);
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_request_rejects_unknown_fields_and_long_opaque_reference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut body = json!({
+            "source_host_id": "source",
+            "source_path": "/source",
+            "destination_host_id": "destination",
+            "destination_path": "/destination",
+            "opaque_ref": "x".repeat(257),
+        });
+        let request: TransferFileRequest = serde_json::from_value(body.clone())?;
+        let error = request
+            .validate()
+            .err()
+            .ok_or("expected invalid trace reference")?;
+        assert_eq!(error.code, "invalid_opaque_ref");
+        body["opaque_ref"] = json!("x");
+        body["unknown"] = json!(true);
+        assert!(serde_json::from_value::<TransferFileRequest>(body).is_err());
+        Ok(())
     }
 
     #[test]

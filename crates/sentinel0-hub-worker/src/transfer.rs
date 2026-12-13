@@ -3,18 +3,15 @@
 use super::{PendingRequest, TenantHub, json_error};
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
+pub use sentinel0_hub_core::TransferFileRequest;
 use sentinel0_hub_core::{
-    ExportChunkResult, ExportPlan, HostRegistry, HostResolutionError, TransferAckError,
-    TransferChunkAck, TransferProtocolError, export_chunk_payload, export_complete_payload,
-    export_init_payload, export_session_payload, hex_transfer_id, parse_export_chunk_result,
-    parse_export_digest, parse_export_plan, parse_transfer_chunk_ack, parse_upload_result,
-    transfer_success_result, upload_complete_payload, upload_init_payload,
-    validate_destination_chunk_ack, validate_export_chunk_binary, validate_upload_init,
+    ExportChunkResult, TRANSFER_DEADLINE, TransferChunkAck, TransferFailure, TransferSide,
+    TransferWait, execute_transfer, export_chunk_payload, finish_transfer_wait, hex_transfer_id,
+    parse_export_chunk_result, parse_transfer_chunk_ack,
 };
 use sentinel0_proto::{Message, Op, decode_binary_frame};
-use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, future::Future};
 use worker::{Delay, Response, Result, WebSocket, console_warn};
 
 pub type TransferChunkKey = (String, String, u32);
@@ -22,62 +19,11 @@ pub type BinaryWaiters = std::collections::HashMap<TransferChunkKey, oneshot::Se
 pub type AckWaiters =
     std::collections::HashMap<TransferChunkKey, oneshot::Sender<TransferChunkAck>>;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TransferFileRequest {
-    source_host_id: String,
-    source_path: String,
-    destination_host_id: String,
-    destination_path: String,
-    #[serde(default)]
-    overwrite: bool,
-    #[serde(default)]
-    land_in_place: bool,
-    #[serde(default)]
-    opaque_ref: Option<String>,
-}
-
-struct TransferFailure {
-    status: u16,
-    code: &'static str,
-    message: String,
-}
-
-impl TransferFailure {
-    fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-        }
-    }
-
-    fn protocol(error: TransferProtocolError) -> Self {
-        match error {
-            TransferProtocolError::TooLarge(size) => Self::new(
-                413,
-                "file_too_large",
-                format!("source file is {size} bytes; Hub transfer limit is 512 MiB"),
-            ),
-            TransferProtocolError::AgentRejected(error) => Self::new(
-                400,
-                "agent_rejected",
-                format!("{}: {}", error.code, error.message),
-            ),
-            other => Self::new(502, "transfer_protocol_error", other.to_string()),
-        }
-    }
-
-    fn response(self) -> Result<Response> {
-        json_error(self.status, self.code, &self.message)
-    }
-}
-
 impl TenantHub {
     pub(super) async fn transfer_file(&self, request: TransferFileRequest) -> Result<Response> {
         match self.transfer_file_inner(&request).await {
             Ok(body) => Response::from_json(&body),
-            Err(error) => error.response(),
+            Err(error) => json_error(error.status, error.code, &error.message),
         }
     }
 
@@ -85,200 +31,55 @@ impl TenantHub {
         &self,
         request: &TransferFileRequest,
     ) -> std::result::Result<Value, TransferFailure> {
-        if request
-            .opaque_ref
-            .as_deref()
-            .is_some_and(|value| value.chars().count() > 256)
-        {
-            return Err(TransferFailure::new(
-                400,
-                "invalid_opaque_ref",
-                "opaque_ref must be at most 256 characters",
-            ));
-        }
+        request.validate()?;
         let live = self.live_sockets().map_err(|error| {
             TransferFailure::new(503, "hub_state_unavailable", error.to_string())
         })?;
         let registry = self.load_registry(&live).map_err(|error| {
             TransferFailure::new(503, "hub_state_unavailable", error.to_string())
         })?;
-        let source_host_id = resolve_host(&registry, &request.source_host_id)?;
-        let destination_host_id = resolve_host(&registry, &request.destination_host_id)?;
-        if source_host_id == destination_host_id {
-            return Err(TransferFailure::new(
-                400,
-                "same_host",
-                "source and destination must be different hosts",
-            ));
-        }
-        let source = live.get(&source_host_id).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "source host has no active agent socket",
-            )
-        })?;
-        let destination = live.get(&destination_host_id).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "destination host has no active agent socket",
-            )
-        })?;
+        let route = request.resolve_route(&registry)?;
+        let (source, destination) = route.connections(|host| live.get(host).cloned())?;
 
         let transfer_id = format!(
             "{:016x}{:016x}",
             super::now_millis(),
             self.next_transfer_nonce()
         );
-        let source_init = self
-            .transfer_internal_request(
-                &source,
-                Op::FileExportInit,
-                export_init_payload(&transfer_id, &request.source_path),
-                request.opaque_ref.as_deref(),
-            )
-            .await?;
-        let plan = match parse_export_plan(&source_init, &transfer_id) {
-            Ok(plan) => plan,
-            Err(error) => {
-                // Even a rejected plan can leave a live export on the agent.
-                self.best_effort_export_cleanup(
-                    &source,
-                    &transfer_id,
-                    request.opaque_ref.as_deref(),
+        let source = &source;
+        let destination = &destination;
+        let opaque_ref = request.opaque_ref.as_deref();
+        let source_id = route.source.as_str();
+        let destination_id = route.destination.as_str();
+        execute_transfer(
+            request,
+            &route,
+            &transfer_id,
+            |side, op, payload| {
+                self.transfer_internal_request(
+                    match side {
+                        TransferSide::Source => source,
+                        TransferSide::Destination => destination,
+                    },
+                    op,
+                    payload,
+                    opaque_ref,
                 )
-                .await;
-                return Err(TransferFailure::protocol(error));
-            }
-        };
-
-        let result = self
-            .transfer_after_source_init(
-                request,
-                &source_host_id,
-                &destination_host_id,
-                &source,
-                &destination,
-                &plan,
-            )
-            .await;
-        if result.is_err() {
-            self.best_effort_export_cleanup(
-                &source,
-                &plan.transfer_id,
-                request.opaque_ref.as_deref(),
-            )
-            .await;
-        }
-        result
-    }
-
-    async fn transfer_after_source_init(
-        &self,
-        request: &TransferFileRequest,
-        source_host_id: &str,
-        destination_host_id: &str,
-        source: &WebSocket,
-        destination: &WebSocket,
-        plan: &ExportPlan,
-    ) -> std::result::Result<Value, TransferFailure> {
-        let destination_init = self
-            .transfer_internal_request(
-                destination,
-                Op::UploadInit,
-                upload_init_payload(
-                    plan,
-                    &request.destination_path,
-                    request.overwrite,
-                    request.land_in_place,
-                ),
-                request.opaque_ref.as_deref(),
-            )
-            .await?;
-        validate_upload_init(&destination_init, &plan.transfer_id)
-            .map_err(TransferFailure::protocol)?;
-
-        for index_u64 in 0..plan.num_chunks {
-            let index = u32::try_from(index_u64).map_err(|_| {
-                TransferFailure::new(
-                    502,
-                    "transfer_protocol_error",
-                    "source chunk index exceeds protocol range",
-                )
-            })?;
-            self.transfer_one_chunk(
-                source_host_id,
-                destination_host_id,
-                source,
-                destination,
-                plan,
-                index,
-                request.opaque_ref.as_deref(),
-            )
-            .await?;
-        }
-
-        let source_complete = self
-            .transfer_internal_request(
-                source,
-                Op::FileExportComplete,
-                export_complete_payload(plan),
-                request.opaque_ref.as_deref(),
-            )
-            .await?;
-        let digest =
-            parse_export_digest(&source_complete, plan).map_err(TransferFailure::protocol)?;
-
-        let destination_complete = self
-            .transfer_internal_request(
-                destination,
-                Op::UploadComplete,
-                upload_complete_payload(plan, &digest),
-                request.opaque_ref.as_deref(),
-            )
-            .await?;
-        let upload = parse_upload_result(
-            &destination_complete,
-            &plan.transfer_id,
-            plan.size,
-            &digest.sha256,
-        )
-        .map_err(TransferFailure::protocol)?;
-
-        Ok(transfer_success_result(
-            plan,
-            source_host_id,
-            destination_host_id,
-            &request.source_path,
-            &upload,
-        ))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "chunk transfer keeps source, destination, plan, index, and trace context explicit"
-    )]
-    async fn transfer_one_chunk(
-        &self,
-        source_host_id: &str,
-        destination_host_id: &str,
-        source: &WebSocket,
-        destination: &WebSocket,
-        plan: &ExportPlan,
-        index: u32,
-        opaque_ref: Option<&str>,
-    ) -> std::result::Result<(), TransferFailure> {
-        let (binary, chunk) = self
-            .receive_source_chunk(source_host_id, source, plan, index, opaque_ref)
-            .await?;
-        self.forward_destination_chunk(
-            destination_host_id,
-            destination,
-            plan,
-            index,
-            &binary,
-            chunk.bytes,
+            },
+            |id, index| async move {
+                self.receive_source_chunk(source_id, source, &id, index, opaque_ref)
+                    .await
+            },
+            |id, index, binary| async move {
+                self.forward_destination_chunk(destination_id, destination, &id, index, &binary)
+                    .await
+            },
+            |error| {
+                console_warn!(
+                    "failed to clean source export session {transfer_id}: {}",
+                    error.message
+                );
+            },
         )
         .await
     }
@@ -287,11 +88,11 @@ impl TenantHub {
         &self,
         source_host_id: &str,
         source: &WebSocket,
-        plan: &ExportPlan,
+        transfer_id: &str,
         index: u32,
         opaque_ref: Option<&str>,
     ) -> std::result::Result<(Vec<u8>, ExportChunkResult), TransferFailure> {
-        let key = (source_host_id.to_owned(), plan.transfer_id.clone(), index);
+        let key = (source_host_id.to_owned(), transfer_id.to_owned(), index);
         let (binary_tx, binary_rx) = oneshot::channel();
         self.transfer_binary_waiters
             .borrow_mut()
@@ -300,7 +101,7 @@ impl TenantHub {
             .transfer_internal_request(
                 source,
                 Op::FileExportChunk,
-                export_chunk_payload(&plan.transfer_id, index),
+                export_chunk_payload(transfer_id, index),
                 opaque_ref,
             )
             .await;
@@ -311,33 +112,21 @@ impl TenantHub {
                 return Err(error);
             }
         };
-        let chunk = match parse_export_chunk_result(&response, &plan.transfer_id, index) {
+        let chunk = match parse_export_chunk_result(&response, transfer_id, index) {
             Ok(chunk) => chunk,
             Err(error) => {
                 self.transfer_binary_waiters.borrow_mut().remove(&key);
                 return Err(TransferFailure::protocol(error));
             }
         };
-        let binary = match select(binary_rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(binary), _)) => binary,
-            Either::Left((Err(_), _)) => {
-                return Err(TransferFailure::new(
-                    502,
-                    "agent_disconnected",
-                    "source binary transfer channel closed",
-                ));
-            }
-            Either::Right(((), _)) => {
+        let binary = wait_for_reply(
+            binary_rx,
+            async {
                 self.transfer_binary_waiters.borrow_mut().remove(&key);
-                return Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "source binary chunk deadline exceeded",
-                ));
-            }
-        };
-        validate_export_chunk_binary(&binary, plan, index, &chunk)
-            .map_err(TransferFailure::protocol)?;
+            },
+            TransferWait::SourceBinary,
+        )
+        .await?;
         Ok((binary, chunk))
     }
 
@@ -345,14 +134,13 @@ impl TenantHub {
         &self,
         destination_host_id: &str,
         destination: &WebSocket,
-        plan: &ExportPlan,
+        transfer_id: &str,
         index: u32,
         binary: &[u8],
-        expected_bytes: u64,
-    ) -> std::result::Result<(), TransferFailure> {
+    ) -> std::result::Result<TransferChunkAck, TransferFailure> {
         let key = (
             destination_host_id.to_owned(),
-            plan.transfer_id.clone(),
+            transfer_id.to_owned(),
             index,
         );
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -367,32 +155,14 @@ impl TenantHub {
                 format!("destination send failed: {error}"),
             ));
         }
-        let ack = match select(ack_rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(ack), _)) => ack,
-            Either::Left((Err(_), _)) => {
-                return Err(TransferFailure::new(
-                    502,
-                    "agent_disconnected",
-                    "destination transfer acknowledgement channel closed",
-                ));
-            }
-            Either::Right(((), _)) => {
+        wait_for_reply(
+            ack_rx,
+            async {
                 self.transfer_ack_waiters.borrow_mut().remove(&key);
-                return Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "destination transfer acknowledgement deadline exceeded",
-                ));
-            }
-        };
-        validate_destination_chunk_ack(&ack, index, expected_bytes).map_err(|error| {
-            let code = match error {
-                TransferAckError::Rejected(_) => "destination_chunk_rejected",
-                TransferAckError::IncorrectBytes { .. } => "transfer_protocol_error",
-            };
-            TransferFailure::new(502, code, error.to_string())
-        })?;
-        Ok(())
+            },
+            TransferWait::DestinationAck,
+        )
+        .await
     }
 
     async fn transfer_internal_request(
@@ -438,44 +208,14 @@ impl TenantHub {
                 format!("agent send failed: {error}"),
             ));
         }
-        match select(rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(message), _)) => Ok(message),
-            Either::Left((Err(_), _)) => Err(TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "agent response channel closed",
-            )),
-            Either::Right(((), _)) => {
+        wait_for_reply(
+            rx,
+            async {
                 self.pending.borrow_mut().remove(&request_id);
-                Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "agent transfer operation deadline exceeded",
-                ))
-            }
-        }
-    }
-
-    async fn best_effort_export_cleanup(
-        &self,
-        source: &WebSocket,
-        transfer_id: &str,
-        opaque_ref: Option<&str>,
-    ) {
-        if let Err(error) = self
-            .transfer_internal_request(
-                source,
-                Op::FileExportComplete,
-                export_session_payload(transfer_id),
-                opaque_ref,
-            )
-            .await
-        {
-            console_warn!(
-                "failed to clean source export session {transfer_id}: {}",
-                error.message
-            );
-        }
+            },
+            TransferWait::AgentResponse,
+        )
+        .await
     }
 
     pub(super) fn handle_transfer_binary(&self, host_id: &str, raw: Vec<u8>) {
@@ -526,22 +266,20 @@ impl TenantHub {
     }
 }
 
-fn resolve_host(
-    registry: &HostRegistry,
-    selector: &str,
-) -> std::result::Result<String, TransferFailure> {
-    registry
-        .resolve(Some(selector))
-        .map(|host| host.host_id.clone())
-        .map_err(|error| match error {
-            HostResolutionError::NotFound(_) | HostResolutionError::NoEligibleHost => {
-                TransferFailure::new(404, "agent_offline", error.to_string())
+async fn wait_for_reply<T>(
+    receiver: oneshot::Receiver<T>,
+    remove_waiter: impl Future<Output = ()>,
+    kind: TransferWait,
+) -> std::result::Result<T, TransferFailure> {
+    finish_transfer_wait(
+        async {
+            match select(receiver, Delay::from(TRANSFER_DEADLINE)).await {
+                Either::Left((reply, _)) => Some(reply),
+                Either::Right(((), _)) => None,
             }
-            HostResolutionError::Ambiguous(_) | HostResolutionError::AmbiguousDefault => {
-                TransferFailure::new(400, "ambiguous_host", error.to_string())
-            }
-            HostResolutionError::DefaultOffline(_) => {
-                TransferFailure::new(409, "default_host_offline", error.to_string())
-            }
-        })
+        },
+        remove_waiter,
+        kind,
+    )
+    .await
 }
