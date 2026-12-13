@@ -17,3 +17,17 @@ pub fn object_schema(
         "additionalProperties": false
     })
 }
+
+pub fn nullable_string() -> Value {
+    json!({"type": ["string", "null"]})
+}
+
+pub fn opaque_ref_schema() -> Value {
+    json!({"type": ["string", "null"], "maxLength": 256})
+}
+
+pub fn with_host_and_ref(mut fields: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
+    fields.push(("host_id", nullable_string()));
+    fields.push(("opaque_ref", opaque_ref_schema()));
+    fields
+}

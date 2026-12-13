@@ -2,7 +2,7 @@
 
 //! Portable Sentinel0² Hub state and compatibility logic.
 //!
-//! This crate deliberately contains no HTTP, WebSocket, filesystem, SQLite,
+//! This crate deliberately contains no HTTP, WebSocket, filesystem, SQLite runtime,
 //! Cloudflare, or Tokio assumptions. Native and Worker frontends share it.
 
 use sentinel0_proto::{HostInfo, Op};
@@ -16,6 +16,7 @@ use thiserror::Error;
 mod hub_tools;
 mod jobs;
 mod mcp;
+pub mod persistence;
 mod request;
 mod schema;
 mod tooling;
@@ -29,10 +30,11 @@ pub use hub_tools::{
 pub use jobs::{JOB_COMPLETED_EVENT, JobCompletion, JobEventError, parse_job_completion};
 pub use mcp::{
     JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, MCP_HEADER_MISMATCH,
-    MCP_PROTOCOL_VERSION, McpDirectCall, McpHubCall, McpRequest, McpRequestError, McpToolCall,
-    direct_response_part, mcp_discover_response, mcp_jsonrpc_error, mcp_jsonrpc_result,
-    mcp_response_meta, mcp_server_info, mcp_tool_error, mcp_tool_result_from_direct,
-    mcp_tool_success, mcp_tools_list_response, parse_mcp_direct_call, parse_mcp_tool_call,
+    MCP_PROTOCOL_VERSION, McpDirectCall, McpHubCall, McpRequest, McpRequestError, McpResponseKind,
+    McpToolCall, compose_service_status, direct_response_part, mcp_discover_response,
+    mcp_http_response, mcp_jsonrpc_error, mcp_jsonrpc_result, mcp_response_meta, mcp_server_info,
+    mcp_tool_error, mcp_tool_result_from_direct, mcp_tool_success, mcp_tools_list_response,
+    optional_string, parse_mcp_direct_call, parse_mcp_tool_call, required_string,
     validate_modern_mcp_request,
 };
 pub use request::{

@@ -72,6 +72,19 @@ pub enum McpRequestError {
 }
 
 impl McpRequestError {
+    /// HTTP status for a rejected MCP envelope, shared by both adapters.
+    #[must_use = "the result determines the HTTP status"]
+    pub const fn requires_http_bad_request(&self) -> bool {
+        matches!(
+            self,
+            Self::MethodHeaderMismatch
+                | Self::NameHeaderMismatch
+                | Self::ProtocolVersion
+                | Self::MetaProtocolVersion
+                | Self::InvalidJsonRpc
+        )
+    }
+
     #[must_use = "the returned code determines the JSON-RPC error classification"]
     pub const fn jsonrpc_code(&self) -> i64 {
         match self {
@@ -351,6 +364,123 @@ pub fn mcp_tool_result_from_direct(response: &DirectResponse) -> Value {
     mcp_tool_error(message, structured)
 }
 
+/// Read a required string argument.
+///
+/// # Errors
+/// Returns an MCP tool error for absent or non-string values.
+pub fn required_string(arguments: &Value, name: &str) -> Result<String, Value> {
+    arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| mcp_tool_error(format!("{name} must be a string"), None))
+}
+
+/// Read a nullable string argument.
+///
+/// # Errors
+/// Returns an MCP tool error for non-string, non-null values.
+pub fn optional_string(arguments: &Value, name: &str) -> Result<Option<String>, Value> {
+    match arguments.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(mcp_tool_error(
+            format!("{name} must be a string or null"),
+            None,
+        )),
+    }
+}
+
+fn http_error_to_tool_result(value: Value) -> Value {
+    let code = value
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("hub_error");
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Hub operation failed");
+    mcp_tool_error(format!("{code}: {message}"), Some(value))
+}
+
+/// Select the MCP representation of a Hub HTTP response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpResponseKind {
+    Direct,
+    Hub,
+    ComposedPart,
+}
+
+/// Convert a decoded HTTP response independently of the transport adapter.
+#[must_use = "the returned value is the MCP response"]
+pub fn mcp_http_response(kind: McpResponseKind, success: bool, value: Value) -> Value {
+    if !success {
+        return if kind == McpResponseKind::ComposedPart {
+            value
+        } else {
+            http_error_to_tool_result(value)
+        };
+    }
+    match kind {
+        McpResponseKind::Direct => match serde_json::from_value::<DirectResponse>(value.clone()) {
+            Ok(response) => mcp_tool_result_from_direct(&response),
+            Err(error) => mcp_tool_error(
+                format!("Hub returned an invalid direct response: {error}"),
+                Some(value),
+            ),
+        },
+        McpResponseKind::Hub => mcp_tool_success(&value),
+        McpResponseKind::ComposedPart => direct_response_part(value),
+    }
+}
+
+/// Compose the service-status tool from its three ordered protocol calls.
+///
+/// # Errors
+/// Returns the dispatch adapter's error if any operation cannot be dispatched.
+pub async fn compose_service_status<F, Fut, E>(
+    arguments: &Value,
+    mut dispatch: F,
+) -> Result<Value, E>
+where
+    F: FnMut(Option<String>, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, E>>,
+{
+    let service = match required_string(arguments, "service") {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    let host_selector = match optional_string(arguments, "host_id") {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    let opaque_ref = match optional_string(arguments, "opaque_ref") {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    let mut base = Map::new();
+    base.insert("service".to_owned(), Value::String(service.clone()));
+    if let Some(opaque_ref) = opaque_ref {
+        base.insert("opaque_ref".to_owned(), Value::String(opaque_ref));
+    }
+    let mut parts = Map::new();
+    for (action, field) in [
+        ("status", "status"),
+        ("is-active", "is_active"),
+        ("is-enabled", "is_enabled"),
+    ] {
+        let mut payload = base.clone();
+        payload.insert("action".to_owned(), Value::String(action.to_owned()));
+        parts.insert(
+            field.to_owned(),
+            dispatch(host_selector.clone(), Value::Object(payload)).await?,
+        );
+    }
+    parts.insert("ok".to_owned(), Value::Bool(true));
+    parts.insert("service".to_owned(), Value::String(service));
+    Ok(mcp_tool_success(&Value::Object(parts)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +533,62 @@ mod tests {
             composed_part_with_envelope(json!({"unrecognised": true}))["error"],
             "invalid_hub_response"
         );
+    }
+
+    #[test]
+    fn http_response_classification_preserves_error_and_payload_contracts() {
+        let failure =
+            json!({"ok": false, "error": "host_not_found", "message": "unknown", "extra": 7});
+        for kind in [McpResponseKind::Direct, McpResponseKind::Hub] {
+            let result = mcp_http_response(kind, false, failure.clone());
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["content"][0]["text"], "host_not_found: unknown");
+            assert_eq!(result["structuredContent"], failure);
+        }
+        assert_eq!(
+            mcp_http_response(McpResponseKind::ComposedPart, false, failure.clone()),
+            failure
+        );
+
+        let direct = json!({"ok": true, "result": {"bytes": 7}, "hub_request_id": "hreq", "replayed": false});
+        let result = mcp_http_response(McpResponseKind::Direct, true, direct.clone());
+        assert_eq!(result["structuredContent"], json!({"bytes": 7}));
+        assert_eq!(result["isError"], false);
+        assert_eq!(
+            mcp_http_response(McpResponseKind::ComposedPart, true, direct),
+            json!({"ok": true, "bytes": 7})
+        );
+        let body = json!({"ok": true, "hosts": []});
+        assert_eq!(
+            mcp_http_response(McpResponseKind::Hub, true, body.clone())["structuredContent"],
+            body
+        );
+
+        let invalid = json!({"unexpected": "body"});
+        let result = mcp_http_response(McpResponseKind::Direct, true, invalid.clone());
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"], invalid);
+        assert_eq!(
+            mcp_http_response(McpResponseKind::ComposedPart, true, invalid)["error"],
+            "invalid_hub_response"
+        );
+    }
+
+    #[test]
+    fn required_and_optional_arguments_have_distinct_null_contracts() -> Result<(), Value> {
+        let args = json!({"service": "network", "host_id": null, "wrong": 7});
+        assert_eq!(required_string(&args, "service")?, "network");
+        assert_eq!(optional_string(&args, "host_id")?, None);
+        assert_eq!(optional_string(&args, "missing")?, None);
+        assert_eq!(
+            optional_string(&args, "service")?,
+            Some("network".to_owned())
+        );
+        for name in ["host_id", "missing", "wrong"] {
+            assert!(required_string(&args, name).is_err());
+        }
+        assert!(optional_string(&args, "wrong").is_err());
+        Ok(())
     }
 
     #[test]

@@ -2,13 +2,13 @@
 
 use super::{NotificationsRequest, OpRequest, TenantHub};
 use sentinel0_hub_core::{
-    DirectResponse, HubToolKind, JSONRPC_METHOD_NOT_FOUND, McpHubCall, McpRequest, McpRequestError,
-    McpToolCall, direct_response_part, hub_protocol_call, mcp_discover_response, mcp_jsonrpc_error,
-    mcp_jsonrpc_result, mcp_tool_error, mcp_tool_result_from_direct, mcp_tool_success,
-    mcp_tools_list_response, parse_mcp_tool_call, validate_modern_mcp_request,
+    HubToolKind, JSONRPC_METHOD_NOT_FOUND, McpHubCall, McpRequest, McpRequestError,
+    McpResponseKind, McpToolCall, compose_service_status, hub_protocol_call, mcp_discover_response,
+    mcp_http_response, mcp_jsonrpc_error, mcp_jsonrpc_result, mcp_tool_error, mcp_tool_success,
+    mcp_tools_list_response, parse_mcp_tool_call, required_string, validate_modern_mcp_request,
 };
 use sentinel0_proto::Op;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use worker::{Request, Response, Result};
 
 impl TenantHub {
@@ -70,7 +70,7 @@ impl TenantHub {
                         client_request_id: None,
                     })
                     .await?;
-                direct_response_to_tool_result(response).await
+                convert_response(response, McpResponseKind::Direct).await
             }
             McpToolCall::Hub(call) => self.mcp_hub_call(call).await?,
         };
@@ -83,7 +83,7 @@ impl TenantHub {
                 let response = self
                     .dispatch_protocol_op(protocol.op, protocol.host_selector, protocol.payload)
                     .await?;
-                return Ok(direct_response_to_tool_result(response).await);
+                return Ok(convert_response(response, McpResponseKind::Direct).await);
             }
             Ok(None) => {}
             Err(error) => return Ok(mcp_tool_error(error.to_string(), None)),
@@ -165,59 +165,17 @@ impl TenantHub {
                 self.transfer_file(request).await?
             }
         };
-        Ok(hub_response_to_tool_result(response).await)
+        Ok(convert_response(response, McpResponseKind::Hub).await)
     }
 
     async fn mcp_service_status(&self, arguments: &Value) -> Result<Value> {
-        let service = match required_string(arguments, "service") {
-            Ok(value) => value,
-            Err(error) => return Ok(error),
-        };
-        let host_selector = match optional_string(arguments, "host_id") {
-            Ok(value) => value,
-            Err(error) => return Ok(error),
-        };
-        let opaque_ref = match optional_string(arguments, "opaque_ref") {
-            Ok(value) => value,
-            Err(error) => return Ok(error),
-        };
-
-        let mut base = Map::new();
-        base.insert("service".to_owned(), Value::String(service.clone()));
-        if let Some(opaque_ref) = opaque_ref {
-            base.insert("opaque_ref".to_owned(), Value::String(opaque_ref));
-        }
-
-        let status = self
-            .service_status_part(host_selector.clone(), &base, "status")
-            .await?;
-        let is_active = self
-            .service_status_part(host_selector.clone(), &base, "is-active")
-            .await?;
-        let is_enabled = self
-            .service_status_part(host_selector, &base, "is-enabled")
-            .await?;
-        Ok(mcp_tool_success(&json!({
-            "ok": true,
-            "service": service,
-            "status": status,
-            "is_active": is_active,
-            "is_enabled": is_enabled,
-        })))
-    }
-
-    async fn service_status_part(
-        &self,
-        host_selector: Option<String>,
-        base: &Map<String, Value>,
-        action: &str,
-    ) -> Result<Value> {
-        let mut payload = base.clone();
-        payload.insert("action".to_owned(), Value::String(action.to_owned()));
-        let response = self
-            .dispatch_protocol_op(Op::Service, host_selector, Value::Object(payload))
-            .await?;
-        Ok(direct_response_to_part(response).await)
+        compose_service_status(arguments, |host_selector, payload| async move {
+            let response = self
+                .dispatch_protocol_op(Op::Service, host_selector, payload)
+                .await?;
+            Ok(convert_response(response, McpResponseKind::ComposedPart).await)
+        })
+        .await
     }
 
     async fn mcp_remove_host_label(&self, arguments: &Value) -> Result<Value> {
@@ -233,39 +191,17 @@ impl TenantHub {
         let removed = host.label.is_some();
         let response = self.set_host_label(&host_id, None)?;
         if !(200..300).contains(&response.status_code()) {
-            return Ok(hub_response_to_tool_result(response).await);
+            return Ok(convert_response(response, McpResponseKind::Hub).await);
         }
         Ok(mcp_tool_success(&json!({"ok": true, "removed": removed})))
     }
 }
 
-fn required_string(arguments: &Value, name: &str) -> std::result::Result<String, Value> {
-    arguments
-        .get(name)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| mcp_tool_error(format!("{name} must be a string"), None))
-}
-
-fn optional_string(arguments: &Value, name: &str) -> std::result::Result<Option<String>, Value> {
-    match arguments.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(mcp_tool_error(
-            format!("{name} must be a string or null"),
-            None,
-        )),
-    }
-}
-
 fn modern_request_error(id: &Value, error: &McpRequestError) -> Result<Response> {
-    let status = match error {
-        McpRequestError::MethodHeaderMismatch
-        | McpRequestError::NameHeaderMismatch
-        | McpRequestError::ProtocolVersion
-        | McpRequestError::MetaProtocolVersion
-        | McpRequestError::InvalidJsonRpc => 400,
-        _ => 200,
+    let status = if error.requires_http_bad_request() {
+        400
+    } else {
+        200
     };
     Ok(Response::from_json(&mcp_jsonrpc_error(
         id,
@@ -275,47 +211,12 @@ fn modern_request_error(id: &Value, error: &McpRequestError) -> Result<Response>
     .with_status(status))
 }
 
-async fn direct_response_to_tool_result(response: Response) -> Value {
-    let status = response.status_code();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-
-    if (200..300).contains(&status) {
-        return match serde_json::from_value::<DirectResponse>(value.clone()) {
-            Ok(response) => mcp_tool_result_from_direct(&response),
-            Err(error) => mcp_tool_error(
-                format!("Hub returned an invalid direct response: {error}"),
-                Some(value),
-            ),
-        };
+async fn convert_response(response: Response, kind: McpResponseKind) -> Value {
+    let success = (200..300).contains(&response.status_code());
+    match response_json(response).await {
+        Ok(value) => mcp_http_response(kind, success, value),
+        Err(error) => error,
     }
-    http_error_to_tool_result(value)
-}
-
-async fn direct_response_to_part(response: Response) -> Value {
-    let status = response.status_code();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    if !(200..300).contains(&status) {
-        return value;
-    }
-    direct_response_part(value)
-}
-
-async fn hub_response_to_tool_result(response: Response) -> Value {
-    let status = response.status_code();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    if (200..300).contains(&status) {
-        return mcp_tool_success(&value);
-    }
-    http_error_to_tool_result(value)
 }
 
 async fn response_json(mut response: Response) -> std::result::Result<Value, Value> {
@@ -327,16 +228,4 @@ async fn response_json(mut response: Response) -> std::result::Result<Value, Val
     })?;
     serde_json::from_str::<Value>(&raw)
         .map_err(|error| mcp_tool_error(format!("Hub returned a non-JSON response: {error}"), None))
-}
-
-fn http_error_to_tool_result(value: Value) -> Value {
-    let code = value
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("hub_error");
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("Hub operation failed");
-    mcp_tool_error(format!("{code}: {message}"), Some(value))
 }

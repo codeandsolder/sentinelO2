@@ -1,25 +1,7 @@
 use crate::DirectTool;
-use crate::schema::object_schema;
+use crate::schema::{nullable_string, object_schema, with_host_and_ref};
 use sentinel0_proto::Op;
 use serde_json::{Value, json};
-
-fn nullable_string() -> Value {
-    json!({"type": ["string", "null"]})
-}
-
-fn opaque_ref_schema() -> Value {
-    json!({"type": ["string", "null"], "maxLength": 256})
-}
-
-fn host_schema() -> Value {
-    nullable_string()
-}
-
-fn with_host_and_ref(mut fields: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
-    fields.push(("host_id", host_schema()));
-    fields.push(("opaque_ref", opaque_ref_schema()));
-    fields
-}
 
 #[must_use = "the returned text documents the direct operation"]
 pub const fn direct_tool_description(op: Op) -> &'static str {

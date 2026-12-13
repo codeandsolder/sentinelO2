@@ -5,15 +5,8 @@ use serde_json::Value;
 use thiserror::Error;
 use time::UtcDateTime;
 
-const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum BeginIdempotency {
-    Start,
-    Conflict,
-    Pending { hub_request_id: String },
-    Replay { status: u16, body: Value },
-}
+pub use sentinel0_hub_core::persistence::BeginIdempotency;
+use sentinel0_hub_core::persistence::{self, IDEMPOTENCY_TTL_MS, IdempotencyRow};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -23,6 +16,9 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("job completion host does not match existing job owner")]
     JobHostMismatch,
+    #[error(transparent)]
+    Idempotency(#[from] persistence::IdempotencyError),
+    #[cfg(test)]
     #[error("corrupt idempotency row: {0}")]
     CorruptIdempotency(String),
     #[error("host label is already assigned to {0}")]
@@ -64,70 +60,20 @@ pub struct NativeStore {
 impl NativeStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS hosts (
-                 host_id TEXT PRIMARY KEY,
-                 hostname TEXT NOT NULL,
-                 label TEXT,
-                 disabled INTEGER NOT NULL DEFAULT 0,
-                 agent_version TEXT NOT NULL DEFAULT '',
-                 protocol_version TEXT NOT NULL DEFAULT '',
-                 last_connected_ms INTEGER NOT NULL DEFAULT 0,
-                 last_disconnected_ms INTEGER
-             );
-             CREATE UNIQUE INDEX IF NOT EXISTS hosts_label_unique
-                 ON hosts(label) WHERE label IS NOT NULL;
-             CREATE TABLE IF NOT EXISTS tenant_settings (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS jobs (
-                 job_id TEXT PRIMARY KEY,
-                 host_id TEXT NOT NULL,
-                 tool TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 completion_json TEXT,
-                 created_ms INTEGER NOT NULL,
-                 updated_ms INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs(status);
-             CREATE TABLE IF NOT EXISTS idempotency (
-                 client_request_id TEXT PRIMARY KEY,
-                 fingerprint TEXT NOT NULL,
-                 state TEXT NOT NULL CHECK (state IN ('pending', 'complete')),
-                 hub_request_id TEXT NOT NULL UNIQUE,
-                 host_id TEXT NOT NULL,
-                 response_json TEXT,
-                 http_status INTEGER,
-                 created_ms INTEGER NOT NULL,
-                 expires_ms INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idempotency_expires_idx ON idempotency(expires_ms);
-             CREATE TABLE IF NOT EXISTS notifications (
-                 notification_id TEXT PRIMARY KEY,
-                 kind TEXT NOT NULL,
-                 ref_id TEXT NOT NULL UNIQUE,
-                 summary_json TEXT NOT NULL,
-                 created_ms INTEGER NOT NULL,
-                 read_ms INTEGER,
-                 acked_ms INTEGER
-             );",
-        )?;
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        for statement in persistence::SCHEMA {
+            connection.execute_batch(statement)?;
+        }
         // Existing databases may predate request-to-host correlation.
         let host_id_column_exists = {
-            let mut columns = connection.prepare("PRAGMA table_info(idempotency)")?;
+            let mut columns = connection.prepare(persistence::IDEMPOTENCY_COLUMNS)?;
             let names = columns
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
             names.iter().any(|name| name == "host_id")
         };
         if !host_id_column_exists {
-            connection.execute(
-                "ALTER TABLE idempotency ADD COLUMN host_id TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
+            connection.execute(persistence::ADD_IDEMPOTENCY_HOST, [])?;
         }
         let now_ms = sentinel0_proto::clock::unix_millis(UtcDateTime::now());
         connection.execute(
@@ -138,9 +84,7 @@ impl NativeStore {
     }
 
     pub fn load_host_registry(&self) -> Result<HostRegistry, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT host_id, hostname, label, disabled FROM hosts ORDER BY host_id")?;
+        let mut statement = self.connection.prepare(persistence::LOAD_HOSTS)?;
         let hosts = statement
             .query_map([], |row| {
                 Ok(HostRecord {
@@ -155,8 +99,8 @@ impl NativeStore {
         let default_host_id = self
             .connection
             .query_row(
-                "SELECT value FROM tenant_settings WHERE key = 'default_host_id' LIMIT 1",
-                [],
+                persistence::LOAD_DEFAULT_HOST,
+                params![persistence::DEFAULT_HOST_KEY],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
@@ -166,11 +110,9 @@ impl NativeStore {
     pub fn host_disabled(&self, host_id: &str) -> Result<bool, StoreError> {
         Ok(self
             .connection
-            .query_row(
-                "SELECT disabled FROM hosts WHERE host_id = ?1 LIMIT 1",
-                params![host_id],
-                |row| row.get::<_, i64>(0),
-            )
+            .query_row(persistence::HOST_DISABLED, params![host_id], |row| {
+                row.get::<_, i64>(0)
+            })
             .optional()?
             .is_some_and(|disabled| disabled != 0))
     }
@@ -183,16 +125,7 @@ impl NativeStore {
         protocol_version: &str,
     ) -> Result<(), StoreError> {
         self.connection.execute(
-            "INSERT INTO hosts
-                (host_id, hostname, agent_version, protocol_version,
-                 last_connected_ms, last_disconnected_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)
-             ON CONFLICT(host_id) DO UPDATE SET
-                 hostname = excluded.hostname,
-                 agent_version = excluded.agent_version,
-                 protocol_version = excluded.protocol_version,
-                 last_connected_ms = excluded.last_connected_ms,
-                 last_disconnected_ms = NULL",
+            persistence::PERSIST_HELLO,
             params![
                 host_id,
                 hostname,
@@ -206,7 +139,7 @@ impl NativeStore {
 
     pub fn mark_host_disconnected(&self, host_id: &str) -> Result<(), StoreError> {
         self.connection.execute(
-            "UPDATE hosts SET last_disconnected_ms = ?1 WHERE host_id = ?2",
+            persistence::MARK_DISCONNECTED,
             params![
                 sentinel0_proto::clock::unix_millis(UtcDateTime::now()),
                 host_id
@@ -217,17 +150,16 @@ impl NativeStore {
 
     pub fn set_default_host(&self, host_id: &str) -> Result<(), StoreError> {
         self.connection.execute(
-            "INSERT INTO tenant_settings (key, value) VALUES ('default_host_id', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![host_id],
+            persistence::SET_DEFAULT_HOST,
+            params![persistence::DEFAULT_HOST_KEY, host_id],
         )?;
         Ok(())
     }
 
     pub fn clear_default_host(&self) -> Result<bool, StoreError> {
         Ok(self.connection.execute(
-            "DELETE FROM tenant_settings WHERE key = 'default_host_id'",
-            [],
+            persistence::CLEAR_DEFAULT_HOST,
+            params![persistence::DEFAULT_HOST_KEY],
         )? > 0)
     }
 
@@ -235,28 +167,22 @@ impl NativeStore {
         if let Some(label) = label {
             let owner = self
                 .connection
-                .query_row(
-                    "SELECT host_id FROM hosts WHERE label = ?1 AND host_id <> ?2 LIMIT 1",
-                    params![label, host_id],
-                    |row| row.get::<_, String>(0),
-                )
+                .query_row(persistence::LABEL_OWNER, params![label, host_id], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()?;
             if let Some(owner) = owner {
                 return Err(StoreError::LabelConflict(owner));
             }
         }
-        self.connection.execute(
-            "UPDATE hosts SET label = ?1 WHERE host_id = ?2",
-            params![label, host_id],
-        )?;
+        self.connection
+            .execute(persistence::SET_LABEL, params![label, host_id])?;
         Ok(())
     }
 
     pub fn set_host_disabled(&self, host_id: &str, disabled: bool) -> Result<(), StoreError> {
-        self.connection.execute(
-            "UPDATE hosts SET disabled = ?1 WHERE host_id = ?2",
-            params![disabled, host_id],
-        )?;
+        self.connection
+            .execute(persistence::SET_DISABLED, params![disabled, host_id])?;
         Ok(())
     }
 
@@ -268,70 +194,33 @@ impl NativeStore {
         host_id: &str,
     ) -> Result<BeginIdempotency, StoreError> {
         let now_ms = sentinel0_proto::clock::unix_millis(UtcDateTime::now());
-        self.connection.execute(
-            "DELETE FROM idempotency WHERE expires_ms <= ?1",
-            params![now_ms],
-        )?;
+        self.connection
+            .execute(persistence::EXPIRE_IDEMPOTENCY, params![now_ms])?;
 
         let row = self
             .connection
             .query_row(
-                "SELECT fingerprint, state, hub_request_id, response_json, http_status
-                 FROM idempotency WHERE client_request_id = ?1 LIMIT 1",
+                persistence::LOAD_IDEMPOTENCY,
                 params![client_request_id],
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                    ))
+                    Ok(IdempotencyRow {
+                        fingerprint: row.get(0)?,
+                        state: row.get(1)?,
+                        hub_request_id: row.get(2)?,
+                        response_json: row.get(3)?,
+                        http_status: row.get(4)?,
+                    })
                 },
             )
             .optional()?;
 
-        if let Some((stored_fingerprint, state, stored_request_id, response_json, http_status)) =
-            row
-        {
-            if stored_fingerprint != fingerprint {
-                return Ok(BeginIdempotency::Conflict);
-            }
-            return match state.as_str() {
-                "pending" => Ok(BeginIdempotency::Pending {
-                    hub_request_id: stored_request_id,
-                }),
-                "complete" => {
-                    let response_json = response_json.ok_or_else(|| {
-                        StoreError::CorruptIdempotency(
-                            "complete row has no response_json".to_owned(),
-                        )
-                    })?;
-                    let mut body = serde_json::from_str::<Value>(&response_json)?;
-                    if let Value::Object(values) = &mut body {
-                        values.insert("replayed".to_owned(), Value::Bool(true));
-                    }
-                    let status = http_status
-                        .and_then(|value| u16::try_from(value).ok())
-                        .filter(|value| (100..=599).contains(value))
-                        .ok_or_else(|| {
-                            StoreError::CorruptIdempotency(
-                                "complete row has invalid http_status".to_owned(),
-                            )
-                        })?;
-                    Ok(BeginIdempotency::Replay { status, body })
-                }
-                other => Err(StoreError::CorruptIdempotency(format!(
-                    "unknown state {other:?}"
-                ))),
-            };
+        let decision = persistence::classify_idempotency(row, fingerprint)?;
+        if decision != BeginIdempotency::Start {
+            return Ok(decision);
         }
 
         self.connection.execute(
-            "INSERT INTO idempotency
-                (client_request_id, fingerprint, state, hub_request_id, host_id,
-                 response_json, http_status, created_ms, expires_ms)
-             VALUES (?1, ?2, 'pending', ?3, ?4, NULL, NULL, ?5, ?6)",
+            persistence::INSERT_IDEMPOTENCY,
             params![
                 client_request_id,
                 fingerprint,
@@ -352,8 +241,7 @@ impl NativeStore {
         Ok(self
             .connection
             .query_row(
-                "SELECT client_request_id FROM idempotency
-                 WHERE hub_request_id = ?1 AND host_id = ?2 AND state = 'pending' LIMIT 1",
+                persistence::PENDING_CLIENT_REQUEST,
                 params![hub_request_id, host_id],
                 |row| row.get(0),
             )
@@ -369,9 +257,7 @@ impl NativeStore {
     ) -> Result<(), StoreError> {
         let response_json = serde_json::to_string(body)?;
         self.connection.execute(
-            "UPDATE idempotency SET
-                 state = 'complete', response_json = ?1, http_status = ?2
-             WHERE client_request_id = ?3 AND hub_request_id = ?4 AND state = 'pending'",
+            persistence::COMPLETE_IDEMPOTENCY,
             params![
                 response_json,
                 i64::from(status),
@@ -384,21 +270,16 @@ impl NativeStore {
 
     pub fn mark_running_jobs_orphaned(&self, host_id: &str) -> Result<usize, StoreError> {
         let now_ms = sentinel0_proto::clock::unix_millis(UtcDateTime::now());
-        Ok(self.connection.execute(
-            "UPDATE jobs SET status = 'orphaned', updated_ms = ?1
-             WHERE host_id = ?2 AND status = 'running'",
-            params![now_ms, host_id],
-        )?)
+        Ok(self
+            .connection
+            .execute(persistence::ORPHAN_HOST_JOBS, params![now_ms, host_id])?)
     }
 
     pub fn job_started(&self, job_id: &str, host_id: &str, tool: &str) -> Result<(), StoreError> {
         let now_ms = sentinel0_proto::clock::unix_millis(UtcDateTime::now());
         self.connection.execute(
-            "INSERT INTO jobs
-                (job_id, host_id, tool, status, completion_json, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?4)
-             ON CONFLICT(job_id) DO NOTHING",
-            params![job_id, host_id, tool, now_ms],
+            persistence::START_JOB,
+            params![job_id, host_id, tool, now_ms, now_ms],
         )?;
         Ok(())
     }
@@ -406,11 +287,9 @@ impl NativeStore {
     pub fn job_completed(&self, completion: &JobCompletion) -> Result<(), StoreError> {
         let owner = self
             .connection
-            .query_row(
-                "SELECT host_id FROM jobs WHERE job_id = ?1 LIMIT 1",
-                params![completion.job_id],
-                |row| row.get::<_, String>(0),
-            )
+            .query_row(persistence::JOB_OWNER, params![completion.job_id], |row| {
+                row.get::<_, String>(0)
+            })
             .optional()?;
         if owner
             .as_deref()
@@ -423,30 +302,19 @@ impl NativeStore {
         let completion_json = serde_json::to_string(&completion.data)?;
         let summary_json = serde_json::to_string(&completion.summary())?;
         self.connection.execute(
-            "INSERT INTO jobs
-                (job_id, host_id, tool, status, completion_json, created_ms, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-             ON CONFLICT(job_id) DO UPDATE SET
-                 tool = excluded.tool,
-                 status = excluded.status,
-                 completion_json = excluded.completion_json,
-                 updated_ms = excluded.updated_ms
-             WHERE jobs.host_id = excluded.host_id
-               AND jobs.completion_json IS NULL",
+            persistence::COMPLETE_JOB,
             params![
                 completion.job_id,
                 completion.host_id,
                 completion.tool,
                 completion.status,
                 completion_json,
+                now_ms,
                 now_ms
             ],
         )?;
         self.connection.execute(
-            "INSERT INTO notifications
-                (notification_id, kind, ref_id, summary_json, created_ms, read_ms, acked_ms)
-             VALUES (?1, 'job_completed', ?2, ?3, ?4, NULL, NULL)
-             ON CONFLICT(notification_id) DO NOTHING",
+            persistence::PUBLISH_NOTIFICATION,
             params![
                 format!("job:{}", completion.job_id),
                 completion.job_id,
@@ -459,11 +327,7 @@ impl NativeStore {
 
     pub fn notifications_check(&mut self) -> Result<NotificationsCheck, StoreError> {
         let transaction = self.connection.transaction()?;
-        let mut unread_statement = transaction.prepare(
-            "SELECT notification_id, summary_json FROM notifications
-             WHERE read_ms IS NULL AND acked_ms IS NULL
-             ORDER BY created_ms LIMIT 100",
-        )?;
+        let mut unread_statement = transaction.prepare(persistence::UNREAD_NOTIFICATIONS)?;
         let unread = unread_statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -476,14 +340,13 @@ impl NativeStore {
         for (notification_id, summary_json) in unread {
             completed.push(serde_json::from_str(&summary_json)?);
             transaction.execute(
-                "UPDATE notifications SET read_ms = ?1
-                 WHERE notification_id = ?2 AND read_ms IS NULL AND acked_ms IS NULL",
+                persistence::MARK_NOTIFICATION_READ,
                 params![now_ms, notification_id],
             )?;
         }
 
-        let running = query_jobs_by_status(&transaction, "running", "created_ms")?;
-        let orphaned = query_jobs_by_status(&transaction, "orphaned", "updated_ms")?;
+        let running = query_jobs_by_status(&transaction, persistence::RUNNING_JOBS)?;
+        let orphaned = query_jobs_by_status(&transaction, persistence::ORPHANED_JOBS)?;
         transaction.commit()?;
         Ok(NotificationsCheck {
             completed,
@@ -495,22 +358,17 @@ impl NativeStore {
     pub fn notifications_get(&self, job_id: &str) -> Result<Option<JobView>, StoreError> {
         let row = self
             .connection
-            .query_row(
-                "SELECT job_id, host_id, tool, status, completion_json, created_ms, updated_ms
-                 FROM jobs WHERE job_id = ?1 LIMIT 1",
-                params![job_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                    ))
-                },
-            )
+            .query_row(persistence::LOAD_JOB, params![job_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
             .optional()?;
         let Some((job_id, host_id, tool, status, completion_json, created_ms, updated_ms)) = row
         else {
@@ -534,15 +392,12 @@ impl NativeStore {
     pub fn notifications_ack(&self, job_id: Option<&str>) -> Result<usize, StoreError> {
         let now_ms = sentinel0_proto::clock::unix_millis(UtcDateTime::now());
         let changed = match job_id {
-            None | Some("all") => self.connection.execute(
-                "UPDATE notifications SET acked_ms = ?1 WHERE acked_ms IS NULL",
-                params![now_ms],
-            )?,
-            Some(job_id) => self.connection.execute(
-                "UPDATE notifications SET acked_ms = ?1
-                 WHERE ref_id = ?2 AND acked_ms IS NULL",
-                params![now_ms, job_id],
-            )?,
+            None | Some("all") => self
+                .connection
+                .execute(persistence::ACK_ALL_NOTIFICATIONS, params![now_ms])?,
+            Some(job_id) => self
+                .connection
+                .execute(persistence::ACK_NOTIFICATION, params![now_ms, job_id])?,
         };
         Ok(changed)
     }
@@ -550,16 +405,11 @@ impl NativeStore {
 
 fn query_jobs_by_status(
     connection: &Connection,
-    status: &str,
-    order_column: &str,
+    sql: &str,
 ) -> Result<Vec<JobSummary>, rusqlite::Error> {
-    let sql = format!(
-        "SELECT job_id, host_id, tool, status FROM jobs
-         WHERE status = ?1 ORDER BY {order_column} LIMIT 100"
-    );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare(sql)?;
     statement
-        .query_map(params![status], |row| {
+        .query_map([], |row| {
             Ok(JobSummary {
                 job_id: row.get(0)?,
                 host_id: row.get(1)?,

@@ -1,4 +1,4 @@
-use crate::schema::object_schema;
+use crate::schema::{nullable_string, object_schema, with_host_and_ref};
 use crate::{DIRECT_TOOLS, direct_tool_catalog};
 use sentinel0_proto::Op;
 use serde_json::{Value, json};
@@ -168,19 +168,6 @@ pub const fn hub_tool_description(kind: HubToolKind) -> &'static str {
             "Clear one already-read notification, or all with job_id=\"all\"."
         }
     }
-}
-
-fn nullable_string() -> Value {
-    json!({"type": ["string", "null"]})
-}
-
-fn with_host_and_ref(mut fields: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
-    fields.push(("host_id", nullable_string()));
-    fields.push((
-        "opaque_ref",
-        json!({"type": ["string", "null"], "maxLength": 256}),
-    ));
-    fields
 }
 
 fn git_schema(kind: HubToolKind) -> Value {

@@ -13,13 +13,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sentinel0_hub_core::{
-    DirectResponse, HubToolKind, JSONRPC_METHOD_NOT_FOUND, McpHubCall, McpRequest, McpRequestError,
-    McpToolCall, direct_response_part, hub_protocol_call, mcp_discover_response, mcp_jsonrpc_error,
-    mcp_jsonrpc_result, mcp_tool_error, mcp_tool_result_from_direct, mcp_tool_success,
-    mcp_tools_list_response, parse_mcp_tool_call, validate_modern_mcp_request,
+    HubToolKind, JSONRPC_METHOD_NOT_FOUND, McpHubCall, McpRequest, McpRequestError,
+    McpResponseKind, McpToolCall, compose_service_status, hub_protocol_call, mcp_discover_response,
+    mcp_http_response, mcp_jsonrpc_error, mcp_jsonrpc_result, mcp_tool_error, mcp_tool_success,
+    mcp_tools_list_response, parse_mcp_tool_call, required_string, validate_modern_mcp_request,
 };
 use sentinel0_proto::Op;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 const MCP_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -66,13 +66,10 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn modern_request_error(id: &Value, error: &McpRequestError) -> Response {
-    let status = match error {
-        McpRequestError::MethodHeaderMismatch
-        | McpRequestError::NameHeaderMismatch
-        | McpRequestError::ProtocolVersion
-        | McpRequestError::MetaProtocolVersion
-        | McpRequestError::InvalidJsonRpc => StatusCode::BAD_REQUEST,
-        _ => StatusCode::OK,
+    let status = if error.requires_http_bad_request() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
     };
     (
         status,
@@ -106,7 +103,7 @@ async fn mcp_call(state: AppState, request: McpRequest) -> Response {
                 }),
             )
             .await;
-            direct_response_to_tool_result(direct).await
+            convert_response(direct, McpResponseKind::Direct).await
         }
         McpToolCall::Hub(call) => mcp_hub_call(state, call).await,
     };
@@ -119,7 +116,7 @@ async fn mcp_hub_call(state: AppState, call: McpHubCall) -> Value {
             let response =
                 dispatch_protocol_op(state, protocol.op, protocol.host_selector, protocol.payload)
                     .await;
-            return direct_response_to_tool_result(response).await;
+            return convert_response(response, McpResponseKind::Direct).await;
         }
         Ok(None) => {}
         Err(error) => return mcp_tool_error(error.to_string(), None),
@@ -212,65 +209,24 @@ async fn mcp_hub_call(state: AppState, call: McpHubCall) -> Value {
             super::transfer::v1_transfer_file(State(state), Json(request)).await
         }
     };
-    hub_response_to_tool_result(response).await
+    convert_response(response, McpResponseKind::Hub).await
 }
 
 async fn service_status(state: AppState, arguments: &Value) -> Value {
-    let service = match required_string(arguments, "service") {
+    match compose_service_status(arguments, |host_selector, payload| {
+        let state = state.clone();
+        async move {
+            let response = dispatch_protocol_op(state, Op::Service, host_selector, payload).await;
+            Ok::<_, std::convert::Infallible>(
+                convert_response(response, McpResponseKind::ComposedPart).await,
+            )
+        }
+    })
+    .await
+    {
         Ok(value) => value,
-        Err(error) => return error,
-    };
-    let host_selector = match optional_string(arguments, "host_id") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    let opaque_ref = match optional_string(arguments, "opaque_ref") {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-
-    let mut base = Map::new();
-    base.insert("service".to_owned(), Value::String(service.clone()));
-    if let Some(opaque_ref) = opaque_ref {
-        base.insert("opaque_ref".to_owned(), Value::String(opaque_ref));
+        Err(never) => match never {},
     }
-
-    let status = service_status_part(state.clone(), host_selector.clone(), &base, "status").await;
-    let is_active =
-        service_status_part(state.clone(), host_selector.clone(), &base, "is-active").await;
-    let is_enabled = service_status_part(state, host_selector, &base, "is-enabled").await;
-    mcp_tool_success(&json!({
-        "ok": true,
-        "service": service,
-        "status": status,
-        "is_active": is_active,
-        "is_enabled": is_enabled,
-    }))
-}
-
-async fn service_status_part(
-    state: AppState,
-    host_selector: Option<String>,
-    base: &Map<String, Value>,
-    action: &str,
-) -> Value {
-    let mut payload = base.clone();
-    payload.insert("action".to_owned(), Value::String(action.to_owned()));
-    let response =
-        dispatch_protocol_op(state, Op::Service, host_selector, Value::Object(payload)).await;
-    direct_response_to_part(response).await
-}
-
-async fn direct_response_to_part(response: Response) -> Value {
-    let status = response.status();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    if !status.is_success() {
-        return value;
-    }
-    direct_response_part(value)
 }
 
 async fn remove_host_label(state: AppState, arguments: &Value) -> Value {
@@ -296,59 +252,17 @@ async fn remove_host_label(state: AppState, arguments: &Value) -> Value {
     )
     .await;
     if !response.status().is_success() {
-        return hub_response_to_tool_result(response).await;
+        return convert_response(response, McpResponseKind::Hub).await;
     }
     mcp_tool_success(&json!({"ok": true, "removed": removed}))
 }
 
-fn required_string(arguments: &Value, name: &str) -> Result<String, Value> {
-    arguments
-        .get(name)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| mcp_tool_error(format!("{name} must be a string"), None))
-}
-
-fn optional_string(arguments: &Value, name: &str) -> Result<Option<String>, Value> {
-    match arguments.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(_) => Err(mcp_tool_error(
-            format!("{name} must be a string or null"),
-            None,
-        )),
+async fn convert_response(response: Response, kind: McpResponseKind) -> Value {
+    let success = response.status().is_success();
+    match response_json(response).await {
+        Ok(value) => mcp_http_response(kind, success, value),
+        Err(error) => error,
     }
-}
-
-async fn direct_response_to_tool_result(response: Response) -> Value {
-    let status = response.status();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-
-    if status.is_success() {
-        return match serde_json::from_value::<DirectResponse>(value.clone()) {
-            Ok(response) => mcp_tool_result_from_direct(&response),
-            Err(error) => mcp_tool_error(
-                format!("Hub returned an invalid direct response: {error}"),
-                Some(value),
-            ),
-        };
-    }
-    http_error_to_tool_result(value)
-}
-
-async fn hub_response_to_tool_result(response: Response) -> Value {
-    let status = response.status();
-    let value = match response_json(response).await {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    if status.is_success() {
-        return mcp_tool_success(&value);
-    }
-    http_error_to_tool_result(value)
 }
 
 async fn response_json(response: Response) -> Result<Value, Value> {
@@ -364,21 +278,60 @@ async fn response_json(response: Response) -> Result<Value, Value> {
         .map_err(|error| mcp_tool_error(format!("Hub returned a non-JSON response: {error}"), None))
 }
 
-fn http_error_to_tool_result(value: Value) -> Value {
-    let code = value
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("hub_error");
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("Hub operation failed");
-    mcp_tool_error(format!("{code}: {message}"), Some(value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn composed_service_status_calls_each_action_with_same_host_and_reference()
+    -> Result<(), std::convert::Infallible> {
+        let mut calls = Vec::new();
+        let result = compose_service_status(
+            &json!({"service":"network","host_id":"build","opaque_ref":"trace"}),
+            |host, payload| {
+                let action = payload["action"].clone();
+                calls.push((host, payload));
+                std::future::ready(Ok(json!({"ok": action != "is-active", "action": action})))
+            },
+        )
+        .await?;
+        assert_eq!(calls.len(), 3);
+        for ((host, payload), action) in calls.iter().zip(["status", "is-active", "is-enabled"]) {
+            assert_eq!(host.as_deref(), Some("build"));
+            assert_eq!(
+                payload,
+                &json!({"service":"network","opaque_ref":"trace","action":action})
+            );
+        }
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["status"]["action"], "status");
+        assert_eq!(result["structuredContent"]["is_active"]["ok"], false);
+        assert_eq!(
+            result["structuredContent"]["is_enabled"]["action"],
+            "is-enabled"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_status_rejects_bad_arguments_and_stops_on_transport_failure() {
+        let mut count = 0;
+        let result = compose_service_status(&json!({"service":4}), |_, _| {
+            count += 1;
+            std::future::ready(Err::<Value, _>("transport failed"))
+        })
+        .await;
+        assert_eq!(count, 0);
+        assert!(matches!(result, Ok(value) if value["isError"] == true));
+
+        let result = compose_service_status(&json!({"service":"network"}), |_, _| {
+            count += 1;
+            std::future::ready(Err::<Value, _>("transport failed"))
+        })
+        .await;
+        assert_eq!(result, Err("transport failed"));
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn header_mismatch_is_http_bad_request() {

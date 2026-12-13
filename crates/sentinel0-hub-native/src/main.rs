@@ -39,7 +39,9 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use store::{BeginIdempotency, NativeStore, StoreError};
+#[cfg(test)]
+use store::BeginIdempotency;
+use store::{NativeStore, StoreError};
 
 #[derive(Clone)]
 struct AppState {
@@ -903,27 +905,9 @@ fn begin_native_idempotency(
             &prepared.host_id,
         );
     match begin {
-        Ok(BeginIdempotency::Start) => None,
-        Ok(BeginIdempotency::Conflict) => Some(api_error(
-            StatusCode::CONFLICT,
-            "request_id_conflict",
-            "client_request_id was already used for a different invocation".to_owned(),
-        )),
-        Ok(BeginIdempotency::Pending { hub_request_id }) => Some(
-            (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "ok": false,
-                    "error": "request_in_progress",
-                    "message": "the original invocation is still in progress",
-                    "client_request_id": client_request_id,
-                    "hub_request_id": hub_request_id,
-                    "replayed": false,
-                })),
-            )
-                .into_response(),
-        ),
-        Ok(BeginIdempotency::Replay { status, body }) => Some(value_response(status, body)),
+        Ok(decision) => decision
+            .response(client_request_id)
+            .map(|(status, body)| value_response(status, body)),
         Err(error) => {
             warn!(%error, "idempotency storage unavailable");
             Some(api_error(

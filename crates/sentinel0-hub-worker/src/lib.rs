@@ -31,8 +31,7 @@ const TENANT_HUB_BINDING: &str = "TENANT_HUB";
 const DEFAULT_TENANT: &str = "default";
 const AGENT_TOKEN_SECRET: &str = "SENTINEL0_ENROLLMENT_TOKEN";
 const API_TOKEN_SECRET: &str = "SENTINEL0_API_TOKEN";
-const DEFAULT_HOST_KEY: &str = "default_host_id";
-const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+use sentinel0_hub_core::persistence::{self, IDEMPOTENCY_TTL_MS, IdempotencyRow};
 
 fn now_millis() -> i64 {
     sentinel0_proto::clock::unix_millis(time::UtcDateTime::now())
@@ -152,15 +151,6 @@ struct DbHostRow {
 #[derive(Debug, Deserialize)]
 struct SettingRow {
     value: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct IdempotencyRow {
-    fingerprint: String,
-    state: String,
-    hub_request_id: String,
-    response_json: Option<String>,
-    http_status: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,96 +413,28 @@ impl TenantHub {
 
     fn initialize_schema(&self) -> Result<()> {
         let sql = self.state.storage().sql();
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS hosts (\
-                host_id TEXT PRIMARY KEY,\
-                hostname TEXT NOT NULL,\
-                label TEXT,\
-                disabled INTEGER NOT NULL DEFAULT 0,\
-                agent_version TEXT NOT NULL DEFAULT '',\
-                protocol_version TEXT NOT NULL DEFAULT '',\
-                last_connected_ms INTEGER NOT NULL DEFAULT 0,\
-                last_disconnected_ms INTEGER\
-            )",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE UNIQUE INDEX IF NOT EXISTS hosts_label_unique \
-             ON hosts(label) WHERE label IS NOT NULL",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS tenant_settings (\
-                key TEXT PRIMARY KEY,\
-                value TEXT NOT NULL\
-            )",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS idempotency (\
-                client_request_id TEXT PRIMARY KEY,\
-                fingerprint TEXT NOT NULL,\
-                state TEXT NOT NULL CHECK (state IN ('pending', 'complete')),\
-                hub_request_id TEXT NOT NULL UNIQUE,\
-                host_id TEXT NOT NULL,\
-                response_json TEXT,\
-                http_status INTEGER,\
-                created_ms INTEGER NOT NULL,\
-                expires_ms INTEGER NOT NULL\
-            )",
-            None::<Vec<SqlStorageValue>>,
-        )?;
+        for statement in persistence::SCHEMA {
+            sql.exec(statement, None::<Vec<SqlStorageValue>>)?;
+        }
         // Existing Durable Objects may have the old idempotency schema.
         let columns = sql
             .exec(
-                "PRAGMA table_info(idempotency)",
+                persistence::IDEMPOTENCY_COLUMNS,
                 None::<Vec<SqlStorageValue>>,
             )?
             .to_array::<DbColumnRow>()?;
         if !columns.iter().any(|row| row.name == "host_id") {
             sql.exec(
-                "ALTER TABLE idempotency ADD COLUMN host_id TEXT NOT NULL DEFAULT ''",
+                persistence::ADD_IDEMPOTENCY_HOST,
                 None::<Vec<SqlStorageValue>>,
             )?;
         }
-        sql.exec(
-            "CREATE INDEX IF NOT EXISTS idempotency_expires_idx ON idempotency(expires_ms)",
-            None::<Vec<SqlStorageValue>>,
-        )?;
         sql.exec(
             "CREATE TABLE IF NOT EXISTS active_sessions (\
                 host_id TEXT PRIMARY KEY,\
                 connection_id TEXT NOT NULL UNIQUE,\
                 session_id TEXT NOT NULL,\
                 connected_ms INTEGER NOT NULL\
-            )",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS jobs (\
-                job_id TEXT PRIMARY KEY,\
-                host_id TEXT NOT NULL,\
-                tool TEXT NOT NULL,\
-                status TEXT NOT NULL,\
-                completion_json TEXT,\
-                created_ms INTEGER NOT NULL,\
-                updated_ms INTEGER NOT NULL\
-            )",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs(status)",
-            None::<Vec<SqlStorageValue>>,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS notifications (\
-                notification_id TEXT PRIMARY KEY,\
-                kind TEXT NOT NULL,\
-                ref_id TEXT NOT NULL UNIQUE,\
-                summary_json TEXT NOT NULL,\
-                created_ms INTEGER NOT NULL,\
-                read_ms INTEGER,\
-                acked_ms INTEGER\
             )",
             None::<Vec<SqlStorageValue>>,
         )?;
@@ -602,15 +524,7 @@ impl TenantHub {
         protocol_version: &str,
     ) -> Result<()> {
         self.state.storage().sql().exec(
-            "INSERT INTO hosts (\
-                host_id, hostname, agent_version, protocol_version, last_connected_ms, last_disconnected_ms\
-             ) VALUES (?, ?, ?, ?, ?, NULL) \
-             ON CONFLICT(host_id) DO UPDATE SET \
-                hostname = excluded.hostname, \
-                agent_version = excluded.agent_version, \
-                protocol_version = excluded.protocol_version, \
-                last_connected_ms = excluded.last_connected_ms, \
-                last_disconnected_ms = NULL",
+            persistence::PERSIST_HELLO,
             vec![
                 host_id.into(),
                 hostname.into(),
@@ -624,7 +538,7 @@ impl TenantHub {
 
     fn mark_disconnected(&self, host_id: &str) -> Result<()> {
         self.state.storage().sql().exec(
-            "UPDATE hosts SET last_disconnected_ms = ? WHERE host_id = ?",
+            persistence::MARK_DISCONNECTED,
             vec![now_millis().into(), host_id.into()],
         )?;
         Ok(())
@@ -719,10 +633,7 @@ impl TenantHub {
             .state
             .storage()
             .sql()
-            .exec(
-                "SELECT disabled FROM hosts WHERE host_id = ? LIMIT 1",
-                vec![host_id.into()],
-            )?
+            .exec(persistence::HOST_DISABLED, vec![host_id.into()])?
             .to_array::<DisabledRow>()?;
         Ok(rows.first().is_some_and(|row| row.disabled != 0))
     }
@@ -961,71 +872,23 @@ impl TenantHub {
     ) -> Result<Option<Response>> {
         let now_ms = now_millis();
         let sql = self.state.storage().sql();
-        sql.exec(
-            "DELETE FROM idempotency WHERE expires_ms <= ?",
-            vec![now_ms.into()],
-        )?;
+        sql.exec(persistence::EXPIRE_IDEMPOTENCY, vec![now_ms.into()])?;
 
         let rows = sql
             .exec(
-                "SELECT fingerprint, state, hub_request_id, response_json, http_status \
-                 FROM idempotency WHERE client_request_id = ? LIMIT 1",
+                persistence::LOAD_IDEMPOTENCY,
                 vec![client_request_id.into()],
             )?
             .to_array::<IdempotencyRow>()?;
 
-        if let Some(row) = rows.first() {
-            if row.fingerprint != fingerprint {
-                return Ok(Some(json_error(
-                    409,
-                    "request_id_conflict",
-                    "client_request_id was already used for a different invocation",
-                )?));
-            }
-
-            return match row.state.as_str() {
-                "pending" => Ok(Some(
-                    Response::from_json(&json!({
-                        "ok": false,
-                        "error": "request_in_progress",
-                        "message": "the original invocation is still in progress",
-                        "client_request_id": client_request_id,
-                        "hub_request_id": row.hub_request_id,
-                        "replayed": false,
-                    }))?
-                    .with_status(409),
-                )),
-                "complete" => {
-                    let response_json = row.response_json.as_deref().ok_or_else(|| {
-                        Error::RustError("complete idempotency row has no response_json".to_owned())
-                    })?;
-                    let mut body = serde_json::from_str::<Value>(response_json)
-                        .map_err(|error| Error::RustError(error.to_string()))?;
-                    if let Value::Object(values) = &mut body {
-                        values.insert("replayed".to_owned(), Value::Bool(true));
-                    }
-                    let status = row
-                        .http_status
-                        .and_then(|status| u16::try_from(status).ok())
-                        .filter(|status| (100..=599).contains(status))
-                        .ok_or_else(|| {
-                            Error::RustError(
-                                "complete idempotency row has invalid http_status".to_owned(),
-                            )
-                        })?;
-                    Ok(Some(Response::from_json(&body)?.with_status(status)))
-                }
-                other => Err(Error::RustError(format!(
-                    "unknown idempotency state {other:?}"
-                ))),
-            };
+        let decision = persistence::classify_idempotency(rows.into_iter().next(), fingerprint)
+            .map_err(|error| Error::RustError(error.to_string()))?;
+        if let Some((status, body)) = decision.response(client_request_id) {
+            return Ok(Some(Response::from_json(&body)?.with_status(status)));
         }
 
         sql.exec(
-            "INSERT INTO idempotency (\
-                client_request_id, fingerprint, state, hub_request_id, host_id, \
-                response_json, http_status, created_ms, expires_ms\
-             ) VALUES (?, ?, 'pending', ?, ?, NULL, NULL, ?, ?)",
+            persistence::INSERT_IDEMPOTENCY,
             vec![
                 client_request_id.into(),
                 fingerprint.into(),
@@ -1063,8 +926,7 @@ impl TenantHub {
             .storage()
             .sql()
             .exec(
-                "SELECT client_request_id FROM idempotency \
-                 WHERE hub_request_id = ? AND host_id = ? AND state = 'pending' LIMIT 1",
+                persistence::PENDING_CLIENT_REQUEST,
                 vec![request_id.into(), host_id.into()],
             )?
             .to_array::<IdempotencyRequestRow>()?;
@@ -1108,9 +970,7 @@ impl TenantHub {
         let response_json =
             serde_json::to_string(body).map_err(|error| Error::RustError(error.to_string()))?;
         self.state.storage().sql().exec(
-            "UPDATE idempotency SET \
-                state = 'complete', response_json = ?, http_status = ? \
-             WHERE client_request_id = ? AND hub_request_id = ? AND state = 'pending'",
+            persistence::COMPLETE_IDEMPOTENCY,
             vec![
                 response_json.into(),
                 i64::from(status).into(),
@@ -1124,8 +984,7 @@ impl TenantHub {
     fn mark_running_jobs_orphaned(&self, host_id: &str) -> Result<()> {
         let now_ms = now_millis();
         self.state.storage().sql().exec(
-            "UPDATE jobs SET status = 'orphaned', updated_ms = ? \
-             WHERE host_id = ? AND status = 'running'",
+            persistence::ORPHAN_HOST_JOBS,
             vec![now_ms.into(), host_id.into()],
         )?;
         Ok(())
@@ -1134,8 +993,7 @@ impl TenantHub {
     fn persist_job_started(&self, job_id: &str, host_id: &str, tool: &str) -> Result<()> {
         let now_ms = now_millis();
         self.state.storage().sql().exec(
-            "INSERT INTO jobs (job_id, host_id, tool, status, completion_json, created_ms, updated_ms) \
-             VALUES (?, ?, ?, 'running', NULL, ?, ?) ON CONFLICT(job_id) DO NOTHING",
+            persistence::START_JOB,
             vec![
                 job_id.into(),
                 host_id.into(),
@@ -1151,7 +1009,7 @@ impl TenantHub {
         let sql = self.state.storage().sql();
         let owners = sql
             .exec(
-                "SELECT host_id FROM jobs WHERE job_id = ? LIMIT 1",
+                persistence::JOB_OWNER,
                 vec![completion.job_id.as_str().into()],
             )?
             .to_array::<JobOwnerRow>()?;
@@ -1170,11 +1028,7 @@ impl TenantHub {
         let summary_json = serde_json::to_string(&completion.summary())
             .map_err(|error| Error::RustError(error.to_string()))?;
         sql.exec(
-            "INSERT INTO jobs (job_id, host_id, tool, status, completion_json, created_ms, updated_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET \
-                tool = excluded.tool, status = excluded.status, \
-                completion_json = excluded.completion_json, updated_ms = excluded.updated_ms \
-             WHERE jobs.host_id = excluded.host_id AND jobs.completion_json IS NULL",
+            persistence::COMPLETE_JOB,
             vec![
                 completion.job_id.as_str().into(),
                 completion.host_id.as_str().into(),
@@ -1187,8 +1041,7 @@ impl TenantHub {
         )?;
         let notification_id = format!("job:{}", completion.job_id);
         sql.exec(
-            "INSERT INTO notifications (notification_id, kind, ref_id, summary_json, created_ms, read_ms, acked_ms) \
-             VALUES (?, 'job_completed', ?, ?, ?, NULL, NULL) ON CONFLICT(notification_id) DO NOTHING",
+            persistence::PUBLISH_NOTIFICATION,
             vec![
                 notification_id.into(),
                 completion.job_id.as_str().into(),
@@ -1221,8 +1074,7 @@ impl TenantHub {
         let sql = self.state.storage().sql();
         let unread = sql
             .exec(
-                "SELECT notification_id, summary_json FROM notifications \
-                 WHERE read_ms IS NULL AND acked_ms IS NULL ORDER BY created_ms LIMIT 100",
+                persistence::UNREAD_NOTIFICATIONS,
                 None::<Vec<SqlStorageValue>>,
             )?
             .to_array::<NotificationRow>()?;
@@ -1233,24 +1085,15 @@ impl TenantHub {
                 .map_err(|error| Error::RustError(error.to_string()))?;
             completed.push(summary);
             sql.exec(
-                "UPDATE notifications SET read_ms = ? \
-                 WHERE notification_id = ? AND read_ms IS NULL AND acked_ms IS NULL",
+                persistence::MARK_NOTIFICATION_READ,
                 vec![now_ms.into(), row.notification_id.into()],
             )?;
         }
         let running = sql
-            .exec(
-                "SELECT job_id, host_id AS host, tool, status FROM jobs \
-                 WHERE status = 'running' ORDER BY created_ms LIMIT 100",
-                None::<Vec<SqlStorageValue>>,
-            )?
+            .exec(persistence::RUNNING_JOBS, None::<Vec<SqlStorageValue>>)?
             .to_array::<RunningJobRow>()?;
         let orphaned = sql
-            .exec(
-                "SELECT job_id, host_id AS host, tool, status FROM jobs \
-                 WHERE status = 'orphaned' ORDER BY updated_ms LIMIT 100",
-                None::<Vec<SqlStorageValue>>,
-            )?
+            .exec(persistence::ORPHANED_JOBS, None::<Vec<SqlStorageValue>>)?
             .to_array::<RunningJobRow>()?;
         Response::from_json(&json!({
             "ok": true,
@@ -1267,11 +1110,7 @@ impl TenantHub {
             .state
             .storage()
             .sql()
-            .exec(
-                "SELECT job_id, host_id, tool, status, completion_json, created_ms, updated_ms \
-                 FROM jobs WHERE job_id = ? LIMIT 1",
-                vec![job_id.into()],
-            )?
+            .exec(persistence::LOAD_JOB, vec![job_id.into()])?
             .to_array::<JobRow>()?;
         let Some(row) = rows.first() else {
             return json_error(404, "job_not_found", "unknown job_id");
@@ -1298,13 +1137,11 @@ impl TenantHub {
         let sql = self.state.storage().sql();
         let now_ms = now_millis();
         let cursor = match job_id {
-            None | Some("all") => sql.exec(
-                "UPDATE notifications SET acked_ms = ? WHERE acked_ms IS NULL",
-                vec![now_ms.into()],
-            )?,
+            None | Some("all") => {
+                sql.exec(persistence::ACK_ALL_NOTIFICATIONS, vec![now_ms.into()])?
+            }
             Some(job_id) => sql.exec(
-                "UPDATE notifications SET acked_ms = ? \
-                 WHERE ref_id = ? AND acked_ms IS NULL",
+                persistence::ACK_NOTIFICATION,
                 vec![now_ms.into(), job_id.into()],
             )?,
         };
@@ -1331,10 +1168,7 @@ impl TenantHub {
             .state
             .storage()
             .sql()
-            .exec(
-                "SELECT host_id, hostname, label, disabled FROM hosts ORDER BY host_id",
-                None::<Vec<SqlStorageValue>>,
-            )?
+            .exec(persistence::LOAD_HOSTS, None::<Vec<SqlStorageValue>>)?
             .to_array::<DbHostRow>()?;
         let hosts = rows.into_iter().map(|row| HostRecord {
             connected: live.contains_key(&row.host_id),
@@ -1355,8 +1189,8 @@ impl TenantHub {
             .storage()
             .sql()
             .exec(
-                "SELECT value FROM tenant_settings WHERE key = ? LIMIT 1",
-                vec![DEFAULT_HOST_KEY.into()],
+                persistence::LOAD_DEFAULT_HOST,
+                vec![persistence::DEFAULT_HOST_KEY.into()],
             )?
             .to_array::<SettingRow>()?;
         Ok(rows.first().map(|row| row.value.clone()))
@@ -1425,9 +1259,8 @@ impl TenantHub {
             return json_error(404, "host_not_found", "unknown host_id");
         };
         self.state.storage().sql().exec(
-            "INSERT INTO tenant_settings (key, value) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            vec![DEFAULT_HOST_KEY.into(), host_id.into()],
+            persistence::SET_DEFAULT_HOST,
+            vec![persistence::DEFAULT_HOST_KEY.into(), host_id.into()],
         )?;
         Response::from_json(&json!({
             "ok": true,
@@ -1438,8 +1271,8 @@ impl TenantHub {
 
     fn clear_default_host(&self) -> Result<Response> {
         let cursor = self.state.storage().sql().exec(
-            "DELETE FROM tenant_settings WHERE key = ?",
-            vec![DEFAULT_HOST_KEY.into()],
+            persistence::CLEAR_DEFAULT_HOST,
+            vec![persistence::DEFAULT_HOST_KEY.into()],
         )?;
         Response::from_json(&json!({
             "ok": true,
@@ -1463,10 +1296,7 @@ impl TenantHub {
                 .state
                 .storage()
                 .sql()
-                .exec(
-                    "SELECT host_id FROM hosts WHERE label = ? AND host_id <> ? LIMIT 1",
-                    vec![label.into(), host_id.into()],
-                )?
+                .exec(persistence::LABEL_OWNER, vec![label.into(), host_id.into()])?
                 .to_array::<LabelOwnerRow>()?;
             if let Some(owner) = owners.first() {
                 return json_error(
@@ -1477,7 +1307,7 @@ impl TenantHub {
             }
         }
         self.state.storage().sql().exec(
-            "UPDATE hosts SET label = ? WHERE host_id = ?",
+            persistence::SET_LABEL,
             vec![label.clone().into(), host_id.into()],
         )?;
         Response::from_json(&json!({"ok": true, "host_id": host_id, "label": label}))
@@ -1488,7 +1318,7 @@ impl TenantHub {
             return json_error(404, "host_not_found", "unknown host_id");
         };
         self.state.storage().sql().exec(
-            "UPDATE hosts SET disabled = ? WHERE host_id = ?",
+            persistence::SET_DISABLED,
             vec![disabled.into(), host_id.into()],
         )?;
         if disabled && let Some(socket) = live.get(host_id) {
