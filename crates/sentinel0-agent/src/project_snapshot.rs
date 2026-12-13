@@ -153,22 +153,6 @@ fn parse_status(raw: &[u8]) -> Map<String, Value> {
     ])
 }
 
-fn sum_numstat(raw: &[u8]) -> (u64, u64, u64) {
-    let mut files = 0_u64;
-    let mut ins = 0_u64;
-    let mut dels = 0_u64;
-    for token in raw.split(|byte| *byte == 0) {
-        let line = String::from_utf8_lossy(token);
-        let fields = line.split('\t').collect::<Vec<_>>();
-        if fields.len() >= 2 {
-            files += 1;
-            ins += fields[0].parse().unwrap_or(0);
-            dels += fields[1].parse().unwrap_or(0);
-        }
-    }
-    (files, ins, dels)
-}
-
 fn parse_recent_commits(raw: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(raw)
         .lines()
@@ -210,8 +194,8 @@ async fn git_snapshot(
     )
     .await?;
     require_git_success("diff --cached --numstat", staged_rc, &staged_err)?;
-    let (_, ui, ud) = sum_numstat(&unstaged_raw);
-    let (_, si, sd) = sum_numstat(&staged_raw);
+    let (_, ui, ud) = crate::git_common::parse_numstat(&unstaged_raw);
+    let (_, si, sd) = crate::git_common::parse_numstat(&staged_raw);
 
     let (files_rc, files_raw, files_err) = run_git(policy, root, &["ls-files", "-z"]).await?;
     require_git_success("ls-files", files_rc, &files_err)?;

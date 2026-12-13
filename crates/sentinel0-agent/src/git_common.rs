@@ -131,3 +131,60 @@ pub(super) async fn run_git(
         captured.stderr.rendered(),
     ))
 }
+
+/// Aggregate Git's NUL-delimited numstat format. Rename/copy records have an
+/// empty path in the header followed by two NUL-delimited pathnames. They are
+/// data, not additional statistics records, even if a pathname contains tabs.
+pub(super) fn parse_numstat(raw: &[u8]) -> (u64, u64, u64) {
+    let mut records = raw.split(|byte| *byte == 0);
+    let mut files = 0_u64;
+    let mut insertions = 0_u64;
+    let mut deletions = 0_u64;
+    while let Some(record) = records.next() {
+        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let counts = if added == b"-" && removed == b"-" {
+            Some((0, 0))
+        } else {
+            let count = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
+            count(added).zip(count(removed))
+        };
+        let Some((added, removed)) = counts else {
+            continue;
+        };
+        if path.is_empty() {
+            if records.next().is_none_or(<[u8]>::is_empty)
+                || records.next().is_none_or(<[u8]>::is_empty)
+            {
+                break;
+            }
+        }
+        files = files.saturating_add(1);
+        insertions = insertions.saturating_add(added);
+        deletions = deletions.saturating_add(removed);
+    }
+    (files, insertions, deletions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numstat_aggregates_text_binary_and_renames_without_counting_pathnames() {
+        let raw = b"2\t1\tplain.txt\0-\t-\tbinary\03\t4\t\099\t88\told\0new\tname\01\t2\tlast\0";
+        assert_eq!(parse_numstat(raw), (4, 6, 7));
+    }
+
+    #[test]
+    fn numstat_ignores_invalid_and_incomplete_records() {
+        assert_eq!(
+            parse_numstat(b"bad\t3\tx\01\t2\ty\03\t4\t\0old\0"),
+            (1, 1, 2)
+        );
+    }
+}
