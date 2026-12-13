@@ -37,11 +37,7 @@ struct UploadMeta {
 
 fn valid_upload_id(value: Option<&Value>) -> Result<String, HandlerError> {
     match value {
-        None | Some(Value::Null) => Ok(format!(
-            "{:016x}{:016x}",
-            rand::random::<u64>(),
-            rand::random::<u64>()
-        )),
+        None | Some(Value::Null) => Ok(staging::random_upload_id()),
         Some(Value::String(id))
             if (16..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
         {
@@ -55,12 +51,7 @@ fn valid_upload_id(value: Option<&Value>) -> Result<String, HandlerError> {
 }
 
 fn upload_dir(policy: &Policy, upload_id: &str) -> Result<PathBuf, HandlerError> {
-    let root = staging::staging_root(&policy.upload_base)
-        .map_err(|e| HandlerError::new("io_error", e.to_string()))?;
-    let dir = root.join(upload_id);
-    fs::create_dir_all(dir.join("parts"))
-        .map_err(|e| HandlerError::new("io_error", format!("failed creating upload dir: {e}")))?;
-    Ok(dir)
+    staging::upload_session_dir(&policy.upload_base, upload_id, Some("parts"))
 }
 
 fn meta_path(dir: &Path) -> PathBuf {

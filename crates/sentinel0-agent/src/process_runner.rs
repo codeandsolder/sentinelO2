@@ -530,7 +530,7 @@ fn configure_command(
     command.process_group(0);
     policy
         .tooling
-        .configure_tokio(&mut command)
+        .configure(command.as_std_mut())
         .map_err(ProcessFailure::Setup)?;
     if let Some(cwd) = options.cwd {
         command.current_dir(cwd);

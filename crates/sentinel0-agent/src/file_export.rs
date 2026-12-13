@@ -29,7 +29,7 @@ struct ExportSession {
     next_index: u64,
 }
 
-type SessionMap = HashMap<String, Arc<Mutex<ExportSession>>>;
+type SessionMap = HashMap<[u8; 16], Arc<Mutex<ExportSession>>>;
 
 pub struct ExportChunk {
     pub result: BTreeMap<String, Value>,
@@ -41,15 +41,30 @@ fn sessions() -> &'static Mutex<SessionMap> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn valid_transfer_id(payload: &Map<String, Value>) -> Result<String, HandlerError> {
+// Decode once at the protocol boundary. Session keys and frame identifiers
+// then use the same bytes, regardless of the hexadecimal spelling.
+fn parse_transfer_id(payload: &Map<String, Value>) -> Result<[u8; 16], HandlerError> {
     let id = require_str(payload, "transfer_id")?;
-    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(HandlerError::new(
+    let invalid = || {
+        HandlerError::new(
             "invalid_payload",
             "transfer_id must be a 32-char hex string (16 bytes)",
-        ));
+        )
+    };
+    let mut bytes = [0; 16];
+    if id.len() != bytes.len() * 2 {
+        return Err(invalid());
     }
-    Ok(id.to_ascii_lowercase())
+    for (slot, [high, low]) in bytes.iter_mut().zip(id.as_bytes().as_chunks::<2>().0) {
+        let digit = |byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        *slot = (digit(*high).ok_or_else(invalid)? << 4) | digit(*low).ok_or_else(invalid)?;
+    }
+    Ok(bytes)
 }
 
 fn sweep(map: &mut SessionMap) {
@@ -60,7 +75,7 @@ fn sweep(map: &mut SessionMap) {
     });
 }
 
-fn ensure_session_capacity(map: &SessionMap, transfer_id: &str) -> Result<(), HandlerError> {
+fn ensure_session_capacity(map: &SessionMap, transfer_id: &[u8; 16]) -> Result<(), HandlerError> {
     if map.contains_key(transfer_id) || map.len() < MAX_EXPORT_SESSIONS {
         return Ok(());
     }
@@ -77,7 +92,7 @@ fn ensure_session_capacity(map: &SessionMap, transfer_id: &str) -> Result<(), Ha
 /// # Errors
 /// Returns an error when the requested export path is invalid, disallowed, or unreadable.
 pub fn init(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
-    let transfer_id = valid_transfer_id(payload)?;
+    let transfer_id = parse_transfer_id(payload)?;
     let source = require_str(payload, "source_path")?;
     let mut chunk_size = payload
         .get("chunk_size")
@@ -142,11 +157,14 @@ pub fn init(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
             .map_err(|_| HandlerError::new("internal_error", "export session lock poisoned"))?;
         sweep(&mut map);
         ensure_session_capacity(&map, &transfer_id)?;
-        map.insert(transfer_id.clone(), Arc::new(Mutex::new(session)));
+        map.insert(transfer_id, Arc::new(Mutex::new(session)));
     }
 
     Ok(BTreeMap::from([
-        ("transfer_id".into(), Value::String(transfer_id)),
+        (
+            "transfer_id".into(),
+            Value::String(crate::hex_lower(&transfer_id)),
+        ),
         ("filename".into(), Value::String(filename)),
         (
             "source_path".into(),
@@ -161,7 +179,7 @@ pub fn init(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
 /// # Errors
 /// Returns an error when the export session is invalid or the requested chunk cannot be read.
 pub async fn chunk(payload: &Map<String, Value>) -> Result<ExportChunk, HandlerError> {
-    let transfer_id = valid_transfer_id(payload)?;
+    let transfer_id = parse_transfer_id(payload)?;
     let index = payload
         .get("chunk_index")
         .and_then(Value::as_i64)
@@ -190,7 +208,10 @@ pub async fn chunk(payload: &Map<String, Value>) -> Result<ExportChunk, HandlerE
     .ok_or_else(|| {
         HandlerError::new(
             "not_found",
-            format!("no export session for transfer_id {transfer_id}"),
+            format!(
+                "no export session for transfer_id {}",
+                crate::hex_lower(&transfer_id)
+            ),
         )
     })?;
 
@@ -230,13 +251,14 @@ pub async fn chunk(payload: &Map<String, Value>) -> Result<ExportChunk, HandlerE
     .await
     .map_err(|e| HandlerError::new("internal_error", format!("export worker failed: {e}")))??;
 
-    let transfer_bytes = crate::decode_transfer_id_hex(&transfer_id)
-        .map_err(|error| HandlerError::new("invalid_payload", error))?;
-    let binary_frame = sentinel0_proto::encode_binary_frame(transfer_bytes, frame_index, &data);
+    let binary_frame = sentinel0_proto::encode_binary_frame(transfer_id, frame_index, &data);
 
     Ok(ExportChunk {
         result: BTreeMap::from([
-            ("transfer_id".into(), Value::String(transfer_id)),
+            (
+                "transfer_id".into(),
+                Value::String(crate::hex_lower(&transfer_id)),
+            ),
             ("chunk_index".into(), Value::from(index)),
             (
                 "bytes".into(),
@@ -251,7 +273,7 @@ pub async fn chunk(payload: &Map<String, Value>) -> Result<ExportChunk, HandlerE
 /// # Errors
 /// Returns an error when the export session is invalid or cannot be finalized.
 pub fn complete(payload: &Map<String, Value>) -> HandlerResult {
-    let transfer_id = valid_transfer_id(payload)?;
+    let transfer_id = parse_transfer_id(payload)?;
     let session = {
         let mut map = sessions()
             .lock()
@@ -261,7 +283,10 @@ pub fn complete(payload: &Map<String, Value>) -> HandlerResult {
     .ok_or_else(|| {
         HandlerError::new(
             "not_found",
-            format!("no export session for transfer_id {transfer_id}"),
+            format!(
+                "no export session for transfer_id {}",
+                crate::hex_lower(&transfer_id)
+            ),
         )
     })?;
 
@@ -275,7 +300,10 @@ pub fn complete(payload: &Map<String, Value>) -> HandlerResult {
     });
 
     Ok(BTreeMap::from([
-        ("transfer_id".into(), Value::String(transfer_id)),
+        (
+            "transfer_id".into(),
+            Value::String(crate::hex_lower(&transfer_id)),
+        ),
         ("size".into(), Value::from(session.size)),
         ("chunks_read".into(), Value::from(session.next_index)),
         ("num_chunks".into(), Value::from(session.num_chunks)),
@@ -306,13 +334,30 @@ mod tests {
         }));
         let mut map = SessionMap::new();
         for index in 0..MAX_EXPORT_SESSIONS {
-            map.insert(format!("{index:032x}"), Arc::clone(&session));
+            map.insert((index as u128).to_be_bytes(), Arc::clone(&session));
         }
-        let error =
-            ensure_session_capacity(&map, "ffffffffffffffffffffffffffffffff").test_error()?;
+        let error = ensure_session_capacity(&map, &[255; 16]).test_error()?;
         assert_eq!(error.code, "busy");
-        assert!(ensure_session_capacity(&map, &format!("{:032x}", 0)).is_ok());
+        assert!(ensure_session_capacity(&map, &[0; 16]).is_ok());
 
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_hex_transfer_ids_without_panicking() -> TestResult {
+        for id in [
+            "",
+            "+0112233445566778899aabbccddeeff",
+            "aéaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "gg112233445566778899aabbccddeeff",
+        ] {
+            let error = parse_transfer_id(&Map::from_iter([(
+                "transfer_id".into(),
+                Value::String(id.into()),
+            )]))
+            .test_error()?;
+            assert_eq!(error.code, "invalid_payload");
+        }
         Ok(())
     }
 
@@ -328,7 +373,7 @@ mod tests {
             }],
             ..Policy::default()
         };
-        let transfer_id = "00112233445566778899aabbccddeeff";
+        let transfer_id = "00112233445566778899AABBCCDDEEFF";
         let start = init(
             &policy,
             &Map::from_iter([
@@ -342,6 +387,7 @@ mod tests {
         )
         .test_value()?;
         assert_eq!(start["num_chunks"], 2);
+        assert_eq!(start["transfer_id"], transfer_id.to_ascii_lowercase());
 
         let first = chunk(&Map::from_iter([
             ("transfer_id".into(), Value::String(transfer_id.into())),
@@ -351,10 +397,17 @@ mod tests {
         .test_value()?;
         let frame = sentinel0_proto::decode_binary_frame(&first.binary_frame).test_value()?;
         assert_eq!(frame.payload, b"abc");
+        assert_eq!(
+            crate::hex_lower(&frame.transfer_id),
+            transfer_id.to_ascii_lowercase()
+        );
         assert_eq!(first.result["chunk_index"], 0);
 
         let _ = chunk(&Map::from_iter([
-            ("transfer_id".into(), Value::String(transfer_id.into())),
+            (
+                "transfer_id".into(),
+                Value::String(transfer_id.to_ascii_lowercase()),
+            ),
             ("chunk_index".into(), Value::from(1)),
         ]))
         .await

@@ -474,22 +474,6 @@ fn process_error_tail(captured: &crate::process_output::CapturedOutput) -> Strin
     .join(" / ")
 }
 
-/// Preserve cleanup and still-running metadata for every bounded subprocess
-/// timeout, whether validating, installing, or atomically committing a file.
-fn process_timeout_details(
-    captured: &crate::process_output::TimedOutOutput,
-    cleanup_error: Option<String>,
-) -> Map<String, Value> {
-    let mut details = Map::new();
-    if captured.left_running {
-        details.insert("left_running".into(), Value::Bool(true));
-    }
-    if let Some(cleanup_error) = cleanup_error {
-        details.insert("cleanup_error".into(), Value::String(cleanup_error));
-    }
-    details
-}
-
 async fn execute_validator(policy: &Policy, argv: &[String]) -> Result<(), HandlerError> {
     let outcome = process_runner::run_argv_with_limits(
         policy,
@@ -535,7 +519,7 @@ async fn execute_validator(policy: &Policy, argv: &[String]) -> Result<(), Handl
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "validation_timeout",
                 format!("validator exceeded {} seconds", VALIDATOR_TIMEOUT.as_secs()),
@@ -973,7 +957,7 @@ async fn run_sudo_edit_step(
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "write_failed",
                 format!(
@@ -1073,7 +1057,7 @@ async fn run_sudo_commit_new(
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "write_failed",
                 "sudo atomic create timed out",

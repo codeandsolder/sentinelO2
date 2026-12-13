@@ -60,17 +60,7 @@ impl Tooling {
 
     /// # Errors
     /// Returns an error when the command environment cannot be configured safely.
-    pub fn configure_tokio(
-        &self,
-        command: &mut tokio::process::Command,
-    ) -> Result<(), HandlerError> {
-        command.env("PATH", self.path_env()?);
-        Ok(())
-    }
-
-    /// # Errors
-    /// Returns an error when the command environment cannot be configured safely.
-    pub fn configure_std(&self, command: &mut std::process::Command) -> Result<(), HandlerError> {
+    pub fn configure(&self, command: &mut std::process::Command) -> Result<(), HandlerError> {
         command.env("PATH", self.path_env()?);
         Ok(())
     }

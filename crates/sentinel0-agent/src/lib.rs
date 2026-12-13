@@ -1163,19 +1163,6 @@ async fn clear_pending(path: Option<PathBuf>) {
     }
 }
 
-fn decode_transfer_id_hex(value: &str) -> Result<[u8; 16], String> {
-    if value.len() != 32 {
-        return Err("transfer_id must be 32 hex characters".into());
-    }
-    let mut bytes = [0_u8; 16];
-    for (index, slot) in bytes.iter_mut().enumerate() {
-        let offset = index * 2;
-        *slot = u8::from_str_radix(&value[offset..offset + 2], 16)
-            .map_err(|error| format!("invalid transfer_id hex: {error}"))?;
-    }
-    Ok(bytes)
-}
-
 fn unix_time_seconds() -> f64 {
     sentinel0_proto::clock::unix_seconds(UtcDateTime::now())
 }
