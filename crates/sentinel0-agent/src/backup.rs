@@ -12,7 +12,7 @@ use std::{
 use time::UtcDateTime;
 
 #[derive(Clone, Copy)]
-pub(crate) enum BackupFormat {
+pub enum BackupFormat {
     Entry,
     DirectoryArchive,
 }
@@ -79,7 +79,7 @@ fn publish_backup(source: &Path, destination: &Path, format: BackupFormat) -> io
     }
 }
 
-pub(crate) fn create_backup(
+pub fn create_backup(
     source: &Path,
     directory: Option<&Path>,
     format: BackupFormat,
@@ -88,7 +88,7 @@ pub(crate) fn create_backup(
     let name = source
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(format.fallback_name());
+        .unwrap_or_else(|| format.fallback_name());
     let stamp = sentinel0_proto::clock::backup_stamp(UtcDateTime::now());
     let nonce = rand::random::<u64>();
     let destination = parent.join(format!(
@@ -107,7 +107,7 @@ pub(crate) fn create_backup(
     Ok(destination)
 }
 
-pub(crate) fn is_own_backup(path: &Path) -> bool {
+pub fn is_own_backup(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
