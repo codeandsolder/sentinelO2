@@ -78,7 +78,7 @@ impl TenantHub {
                 console_warn!(
                     "failed to clean source export session {transfer_id}: {}",
                     error.message
-                )
+                );
             },
         )
         .await

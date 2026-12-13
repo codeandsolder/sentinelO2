@@ -217,8 +217,9 @@ pub enum TransferSide {
     Destination,
 }
 
-/// Execute the protocol once, independently of the transport runtime. The
-/// adapters own socket selection, correlated waiters, deadlines and logging;
+/// Execute the protocol once, independently of the transport runtime.
+///
+/// The adapters own socket selection, correlated waiters, deadlines and logging;
 /// this engine owns operation order, validation, and source-session cleanup.
 /// At most one binary chunk is in flight.
 ///
