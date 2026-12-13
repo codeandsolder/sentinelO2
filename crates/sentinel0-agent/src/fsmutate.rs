@@ -1,9 +1,9 @@
 use crate::{
-    fsutil::rename_no_replace,
+    backup::{BackupFormat, create_backup, is_own_backup},
+    fsutil::{copy_entry, rename_no_replace, sync_parent},
     handler_error::{HandlerError, HandlerResult, require_str},
     policy::Policy,
 };
-use flate2::{Compression, write::GzEncoder};
 use rand::RngExt;
 use serde_json::{Map, Value};
 use std::{
@@ -11,7 +11,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use time::UtcDateTime;
 
 #[cfg(unix)]
 fn resolve_rw(policy: &Policy, raw: &str, label: &str) -> Result<PathBuf, HandlerError> {
@@ -83,125 +82,6 @@ fn checked_entry_exists(
     })
 }
 
-fn backup_file(path: &Path) -> Result<PathBuf, HandlerError> {
-    let backup = path.with_file_name(format!(
-        "{}.bak.{}-{:016x}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file"),
-        sentinel0_proto::clock::backup_stamp(UtcDateTime::now()),
-        rand::rng().random::<u64>()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        copy_entry(path, &backup)?;
-        sync_parent(&backup)
-    })();
-    if let Err(error) = result {
-        let cleanup = match fs::remove_file(&backup) {
-            Ok(()) => None,
-            Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => None,
-            Err(cleanup) => Some(cleanup),
-        };
-        return Err(HandlerError::new(
-            "backup_failed",
-            cleanup.map_or_else(
-                || format!("backup failed: {error}"),
-                |cleanup| {
-                    format!("backup failed: {error}; partial backup cleanup also failed: {cleanup}")
-                },
-            ),
-        ));
-    }
-    Ok(backup)
-}
-
-fn backup_dir(path: &Path) -> Result<PathBuf, HandlerError> {
-    let archive = path.with_file_name(format!(
-        "{}.bak.{}-{:016x}.tar.gz",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("dir"),
-        sentinel0_proto::clock::backup_stamp(UtcDateTime::now()),
-        rand::rng().random::<u64>()
-    ));
-
-    let result = (|| -> Result<(), HandlerError> {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&archive)
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))?;
-        let encoder = GzEncoder::new(file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        tar.follow_symlinks(false);
-        let name = path.file_name().unwrap_or_default();
-        tar.append_dir_all(name, path)
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))?;
-        let encoder = tar
-            .into_inner()
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))?;
-        let file = encoder
-            .finish()
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))?;
-        file.sync_all()
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))?;
-        sync_parent(&archive)
-            .map_err(|e| HandlerError::new("backup_failed", format!("backup failed: {e}")))
-    })();
-
-    if let Err(mut error) = result {
-        if let Err(cleanup) = fs::remove_file(&archive)
-            && cleanup.kind() != io::ErrorKind::NotFound
-        {
-            error
-                .message
-                .push_str("; partial archive cleanup also failed: ");
-            error.message.push_str(&cleanup.to_string());
-        }
-        return Err(error);
-    }
-    Ok(archive)
-}
-
-fn is_own_backup(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some((_, suffix)) = name.rsplit_once(".bak.") else {
-        return false;
-    };
-    let stamp = suffix.strip_suffix(".tar.gz").unwrap_or(suffix);
-
-    // Legacy SentinelX backups were timestamp-only. Hardened backups append a
-    // 16-hex random nonce so create_new() can guarantee collision safety.
-    let timestamp = if stamp.len() >= 17 {
-        let split = stamp.len() - 17;
-        let bytes = stamp.as_bytes();
-        if bytes[split] == b'-' && bytes[split + 1..].iter().all(u8::is_ascii_hexdigit) {
-            &stamp[..split]
-        } else {
-            stamp
-        }
-    } else {
-        stamp
-    };
-    let bytes = timestamp.as_bytes();
-
-    if bytes.len() != 15 && bytes.len() != 22 {
-        return false;
-    }
-    if bytes[8] != b'-' {
-        return false;
-    }
-    if bytes.len() == 22 && bytes[15] != b'.' {
-        return false;
-    }
-
-    bytes.iter().enumerate().all(|(index, byte)| {
-        index == 8 || (bytes.len() == 22 && index == 15) || byte.is_ascii_digit()
-    })
-}
-
 fn remove_existing(path: &Path) -> io::Result<()> {
     let metadata = entry_metadata(path)?;
     if metadata.file_type().is_dir() {
@@ -209,65 +89,6 @@ fn remove_existing(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
-}
-
-fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
-    #[cfg(windows)]
-    let _ = parent;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn clone_symlink(_src: &Path, dst: &Path, target: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, dst)
-}
-#[cfg(windows)]
-fn clone_symlink(src: &Path, dst: &Path, target: &Path) -> io::Result<()> {
-    use std::os::windows::fs::{symlink_dir, symlink_file};
-    if src.is_dir() {
-        symlink_dir(target, dst)
-    } else {
-        symlink_file(target, dst)
-    }
-}
-
-fn copy_entry(src: &Path, dst: &Path) -> io::Result<()> {
-    let metadata = entry_metadata(src)?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        let target = fs::read_link(src)?;
-        clone_symlink(src, dst, &target)?;
-        return Ok(());
-    }
-    if file_type.is_dir() {
-        fs::create_dir(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_entry(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        fs::set_permissions(dst, metadata.permissions())?;
-        #[cfg(unix)]
-        fs::File::open(dst)?.sync_all()?;
-        return Ok(());
-    }
-    if file_type.is_file() {
-        let mut source = fs::File::open(src)?;
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)?;
-        io::copy(&mut source, &mut destination)?;
-        destination.set_permissions(metadata.permissions())?;
-        destination.sync_all()?;
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("unsupported filesystem entry type: {}", src.display()),
-    ))
 }
 
 fn sibling_temp(dst: &Path, role: &str) -> PathBuf {
@@ -625,9 +446,13 @@ pub fn delete(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
     let backup = if own_backup {
         None
     } else if is_dir {
-        Some(backup_dir(&target)?)
+        Some(create_backup(
+            &target,
+            None,
+            BackupFormat::DirectoryArchive,
+        )?)
     } else {
-        Some(backup_file(&target)?)
+        Some(create_backup(&target, None, BackupFormat::Entry)?)
     };
 
     remove_existing(&target)
@@ -887,7 +712,7 @@ mod tests {
         let dir = tempdir().test_value()?;
         let file = dir.path().join("important.txt");
         fs::write(&file, "precious").test_value()?;
-        let backup = backup_file(&file).test_value()?;
+        let backup = create_backup(&file, None, BackupFormat::Entry).test_value()?;
         assert!(is_own_backup(&backup));
 
         Ok(())
@@ -971,7 +796,8 @@ mod tests {
         fs::write(&secret, "outside secret").test_value()?;
         symlink(&secret, victim.join("link")).test_value()?;
 
-        let archive_path = backup_dir(&victim).test_value()?;
+        let archive_path =
+            create_backup(&victim, None, BackupFormat::DirectoryArchive).test_value()?;
         let decoder = GzDecoder::new(fs::File::open(archive_path).test_value()?);
         let mut archive = tar::Archive::new(decoder);
         let mut saw_link = false;

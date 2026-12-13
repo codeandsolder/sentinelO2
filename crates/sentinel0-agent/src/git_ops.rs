@@ -1,11 +1,7 @@
 use crate::{
-    git_common::{git_argv, git_env},
+    git_common::{parse_numstat, run_git, run_git_capture},
     handler_error::{HandlerError, HandlerResult, require_str},
     policy::Policy,
-    process_output::CapturedOutput,
-    process_runner::{
-        ProcessFailure, ProcessGroupKill, ProcessOutcome, RunOptions, run_argv_with_limits,
-    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -18,109 +14,6 @@ const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
 const NET_TIMEOUT: Duration = Duration::from_secs(50);
 const MAX_PATCH: usize = 5 * 1024 * 1024;
 const MAX_DIFF_PATCH: usize = 128 * 1024;
-const MAX_GIT_STDOUT: usize = 32 * 1024 * 1024;
-const MAX_GIT_STDERR: usize = 1024 * 1024;
-
-fn git_process_failure(failure: ProcessFailure) -> HandlerError {
-    match failure {
-        ProcessFailure::Setup(error) => error,
-        ProcessFailure::Spawn(error) => {
-            HandlerError::new("git_failed", format!("failed to start git: {error}"))
-        }
-        ProcessFailure::Capture {
-            error,
-            cleanup_error,
-        } => {
-            let mut details = Map::new();
-            if let Some(error) = cleanup_error {
-                details.insert("cleanup_error".into(), Value::String(error));
-            }
-            HandlerError::with_details("git_failed", format!("git I/O failed: {error}"), details)
-        }
-    }
-}
-
-async fn run_git_capture(
-    policy: &Policy,
-    root: &Path,
-    arguments: &[String],
-    stdin: Option<&[u8]>,
-    stdout_limit: usize,
-    limit: Duration,
-) -> Result<CapturedOutput, HandlerError> {
-    let command = git_argv(policy, root, arguments.iter().map(String::as_str));
-    let env = git_env();
-    let outcome = run_argv_with_limits(
-        policy,
-        &command,
-        limit,
-        RunOptions {
-            cwd: None,
-            env: Some(&env),
-            sanitize_bash_startup: false,
-            stdin,
-            stdout_limit,
-            stderr_limit: MAX_GIT_STDERR,
-            killer: ProcessGroupKill::Direct,
-        },
-    )
-    .await
-    .map_err(git_process_failure)?;
-
-    match outcome {
-        ProcessOutcome::Completed { captured, .. } => Ok(captured),
-        ProcessOutcome::TimedOut {
-            captured,
-            cleanup_error,
-            ..
-        } => {
-            let mut details = Map::new();
-            if captured.left_running {
-                details.insert("left_running".into(), Value::Bool(true));
-            }
-            if let Some(error) = cleanup_error {
-                details.insert("cleanup_error".into(), Value::String(error));
-            }
-            Err(HandlerError::with_details(
-                "git_timeout",
-                format!(
-                    "git {} timed out",
-                    arguments.first().map_or("?", String::as_str)
-                ),
-                details,
-            ))
-        }
-    }
-}
-
-async fn run_git(
-    policy: &Policy,
-    root: &Path,
-    args: &[String],
-    stdin: Option<&[u8]>,
-    limit: Duration,
-) -> Result<(i32, Vec<u8>, Vec<u8>), HandlerError> {
-    let captured = run_git_capture(policy, root, args, stdin, MAX_GIT_STDOUT, limit).await?;
-    if captured.stdout.truncated() {
-        return Err(HandlerError::with_details(
-            "git_output_too_large",
-            format!(
-                "git {} stdout exceeded the {MAX_GIT_STDOUT} byte capture ceiling",
-                args.first().map_or("?", String::as_str)
-            ),
-            Map::from_iter([(
-                "stdout_bytes".into(),
-                Value::from(captured.stdout.total_bytes()),
-            )]),
-        ));
-    }
-
-    Ok((
-        captured.status.code().unwrap_or(-1),
-        captured.stdout.rendered(),
-        captured.stderr.rendered(),
-    ))
-}
 
 async fn run_git_capped_stdout(
     policy: &Policy,
@@ -169,7 +62,7 @@ async fn git_root(policy: &Policy, requested: &str, write: bool) -> Result<PathB
             "git expects a directory or a path inside a repository",
         ));
     }
-    let args = vec!["rev-parse".into(), "--show-toplevel".into()];
+    let args: Vec<String> = vec!["rev-parse".into(), "--show-toplevel".into()];
     let (rc, out, err) = run_git(policy, &start, &args, None, LOCAL_TIMEOUT).await?;
     if rc != 0 || out.is_empty() {
         let text = String::from_utf8_lossy(&err).to_lowercase();
@@ -199,25 +92,6 @@ async fn git_root(policy: &Policy, requested: &str, write: bool) -> Result<PathB
             format!("repository root {root_text:?} lies outside the required file_ops boundary"),
         )
     })
-}
-
-fn parse_numstat(raw: &[u8]) -> (u64, u64, u64) {
-    let mut files = 0;
-    let mut ins = 0;
-    let mut dels = 0;
-    for token in raw.split(|byte| *byte == 0) {
-        let line = String::from_utf8_lossy(token);
-        let fields = line.split('\t').collect::<Vec<_>>();
-        if fields.len() < 2 {
-            continue;
-        }
-        if fields[0].parse::<u64>().is_ok() || fields[0] == "-" {
-            files += 1;
-            ins += fields[0].parse::<u64>().unwrap_or(0);
-            dels += fields[1].parse::<u64>().unwrap_or(0);
-        }
-    }
-    (files, ins, dels)
 }
 
 const fn status_name(letter: char) -> &'static str {
@@ -337,7 +211,7 @@ async fn collect_untracked(
     if !include {
         return Ok((Vec::new(), 0));
     }
-    let args = vec![
+    let args: Vec<String> = vec![
         "ls-files".into(),
         "--others".into(),
         "--exclude-standard".into(),
@@ -360,7 +234,7 @@ async fn diff(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
     let requested = require_str(payload, "path")?;
     let root = git_root(policy, requested, false).await?;
     let options = diff_options(payload)?;
-    let selector = if options.staged && options.unstaged {
+    let selector: Vec<String> = if options.staged && options.unstaged {
         vec!["diff".into(), options.base_ref.into()]
     } else if options.staged {
         vec!["diff".into(), "--cached".into(), options.base_ref.into()]
@@ -519,12 +393,12 @@ async fn patch_numstat(
     patch: &str,
 ) -> Result<(bool, Vec<u8>), HandlerError> {
     let invoke = |extra: Vec<String>| {
-        let mut args = vec!["apply".into()];
+        let mut args: Vec<String> = vec!["apply".into()];
         args.extend(extra);
         args.extend(["--no-3way".into(), "-".into()]);
         args
     };
-    let num_args = invoke(vec!["--numstat".into()]);
+    let num_args = invoke(vec!["--numstat".into(), "-z".into()]);
     let (mut rc, mut out, err) = run_git(
         policy,
         root,
@@ -534,7 +408,7 @@ async fn patch_numstat(
     )
     .await?;
     let recounted = if rc != 0 && String::from_utf8_lossy(&err).contains("corrupt patch") {
-        let args = invoke(vec!["--recount".into(), "--numstat".into()]);
+        let args = invoke(vec!["--recount".into(), "--numstat".into(), "-z".into()]);
         let (retry_rc, retry_out, _) =
             run_git(policy, root, &args, Some(patch.as_bytes()), LOCAL_TIMEOUT).await?;
         rc = retry_rc;
@@ -578,7 +452,7 @@ async fn apply_patch(policy: &Policy, payload: &Map<String, Value>) -> HandlerRe
     let (_, insertions, deletions) = parse_numstat(&numstat);
     let files = patch_paths(patch).len() as u64;
 
-    let mut check_args = vec!["apply".into()];
+    let mut check_args: Vec<String> = vec!["apply".into()];
     if recounted {
         check_args.push("--recount".into());
     }
@@ -599,7 +473,7 @@ async fn apply_patch(policy: &Policy, payload: &Map<String, Value>) -> HandlerRe
     }
 
     if !dry_run {
-        let mut apply_args = vec!["apply".into()];
+        let mut apply_args: Vec<String> = vec!["apply".into()];
         if recounted {
             apply_args.push("--recount".into());
         }
@@ -653,7 +527,7 @@ async fn ls_remote(policy: &Policy, payload: &Map<String, Value>) -> HandlerResu
             "remote must not start with '-'",
         ));
     }
-    let mut args = vec!["ls-remote".into(), "--".into(), remote.into()];
+    let mut args: Vec<String> = vec!["ls-remote".into(), "--".into(), remote.into()];
     if let Some(pattern) = payload.get("ref_pattern").and_then(Value::as_str) {
         if pattern.starts_with('-') {
             return Err(HandlerError::new(
@@ -711,7 +585,7 @@ async fn fetch(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
             "remote must not start with '-'",
         ));
     }
-    let mut args = vec!["fetch".into(), "--prune".into(), "--".into(), remote.into()];
+    let mut args: Vec<String> = vec!["fetch".into(), "--prune".into(), "--".into(), remote.into()];
     if let Some(reference) = payload.get("ref").and_then(Value::as_str) {
         if reference.starts_with('-') {
             return Err(HandlerError::new(
@@ -763,7 +637,7 @@ async fn clone_repo(policy: &Policy, payload: &Map<String, Value>) -> HandlerRes
             "url must not start with '-'",
         ));
     }
-    let mut args = vec!["clone".into()];
+    let mut args: Vec<String> = vec!["clone".into()];
     if let Some(depth) = payload.get("depth").and_then(Value::as_u64) {
         args.extend(["--depth".into(), depth.clamp(1, 1000).to_string()]);
     }
@@ -816,7 +690,7 @@ async fn push(policy: &Policy, payload: &Map<String, Value>) -> HandlerResult {
             "forced push requires expected_remote_sha",
         ));
     }
-    let mut args = vec!["push".into()];
+    let mut args: Vec<String> = vec!["push".into()];
     if let Some(expected) = expected.filter(|_| force) {
         args.push(format!("--force-with-lease={branch}:{expected}"));
     }
@@ -985,7 +859,7 @@ mod tests {
     async fn capped_git_stdout_drains_without_retaining_the_full_patch() -> TestResult {
         let dir = tempdir().test_value()?;
         std::fs::write(dir.path().join("big.txt"), "changed line\n".repeat(10_000)).test_value()?;
-        let args = vec![
+        let args: Vec<String> = vec![
             "diff".into(),
             "--no-index".into(),
             "--".into(),

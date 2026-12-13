@@ -5,7 +5,6 @@ use crate::{
     staging,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rand::RngExt;
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -22,22 +21,17 @@ fn safe_id(value: &str) -> Result<&str, HandlerError> {
 }
 
 fn upload_dir(policy: &Policy, upload_id: &str) -> Result<PathBuf, HandlerError> {
-    let root = staging::staging_root(&policy.upload_base)
-        .map_err(|e| HandlerError::new("io_error", e.to_string()))?;
-    let dir = root.join(format!("edit_{}", safe_id(upload_id)?));
-    fs::create_dir_all(&dir)
-        .map_err(|e| HandlerError::new("io_error", format!("failed creating upload dir: {e}")))?;
-    Ok(dir)
+    staging::upload_session_dir(
+        &policy.upload_base,
+        &format!("edit_{}", safe_id(upload_id)?),
+        None,
+    )
 }
 
 /// # Errors
 /// Returns an error when the staging area cannot be prepared.
 pub fn init(policy: &Policy) -> HandlerResult {
-    let upload_id = format!(
-        "{:016x}{:016x}",
-        rand::rng().random::<u64>(),
-        rand::rng().random::<u64>()
-    );
+    let upload_id = staging::random_upload_id();
     let dir = upload_dir(policy, &upload_id)?;
     Ok(BTreeMap::from([
         ("upload_id".into(), Value::String(upload_id)),

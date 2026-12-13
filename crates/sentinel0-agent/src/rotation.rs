@@ -20,6 +20,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(test)]
 use time::UtcDateTime;
 
 const ROTATED_NAME: &str = "identity.rotated.json";
@@ -90,10 +91,6 @@ fn numeric_claim(claims: &Value, name: &str) -> Option<f64> {
     claims.get(name)?.as_f64()
 }
 
-fn now_seconds() -> f64 {
-    sentinel0_proto::clock::unix_seconds(UtcDateTime::now())
-}
-
 #[must_use = "the result determines whether credential rotation is currently due"]
 pub fn should_rotate(token: &AuthToken) -> bool {
     let Some(claims) = claims(token.expose()) else {
@@ -102,7 +99,7 @@ pub fn should_rotate(token: &AuthToken) -> bool {
     let Some(exp) = numeric_claim(&claims, "exp") else {
         return false;
     };
-    let now = now_seconds();
+    let now = crate::unix_time_seconds();
 
     if let Some(iat) = numeric_claim(&claims, "iat") {
         return now >= iat + (exp - iat) / 2.0;
@@ -128,7 +125,7 @@ fn load_effective_identity_from(rotated: &Path, base: Identity) -> Identity {
         tracing::warn!(path = %rotated.display(), "rotated identity has no expiry; using original");
         return base;
     };
-    if exp <= now_seconds() {
+    if exp <= crate::unix_time_seconds() {
         tracing::warn!(path = %rotated.display(), "rotated identity expired; using original");
         return base;
     }

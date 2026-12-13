@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, Read},
@@ -303,12 +303,23 @@ pub(crate) fn add_timeout_metadata(
 ) {
     out.insert("timed_out".into(), Value::Bool(true));
     add_capture_metadata(out, &captured.stdout, &captured.stderr);
+    out.extend(timeout_cleanup_details(captured, cleanup_error));
+}
+
+/// Metadata common to command results and edit errors. Capture statistics
+/// belong to command results only.
+pub(crate) fn timeout_cleanup_details(
+    captured: &TimedOutOutput,
+    cleanup_error: Option<String>,
+) -> Map<String, Value> {
+    let mut details = Map::new();
     if captured.left_running {
-        out.insert("left_running".into(), Value::Bool(true));
+        details.insert("left_running".into(), Value::Bool(true));
     }
     if let Some(error) = cleanup_error {
-        out.insert("cleanup_error".into(), Value::String(error));
+        details.insert("cleanup_error".into(), Value::String(error));
     }
+    details
 }
 
 #[must_use = "the returned value combines cleanup failures for reporting"]
@@ -398,6 +409,34 @@ pub fn read_bounded_sync<R: Read>(mut reader: R, limit: usize) -> io::Result<Cap
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, TestValue as _};
+
+    #[test]
+    fn timeout_cleanup_fields_preserve_process_status() {
+        for left_running in [false, true] {
+            for cleanup_error in [None, Some("cleanup failed".to_owned())] {
+                let captured = TimedOutOutput {
+                    stdout: CapturedStream::new(16),
+                    stderr: CapturedStream::new(16),
+                    left_running,
+                    capture_error: None,
+                };
+                let details = timeout_cleanup_details(&captured, cleanup_error.clone());
+                let mut out = BTreeMap::new();
+                add_timeout_metadata(&mut out, &captured, cleanup_error.clone());
+                assert_eq!(out.get("timed_out"), Some(&Value::Bool(true)));
+                assert_eq!(
+                    details.get("left_running"),
+                    left_running.then_some(&Value::Bool(true))
+                );
+                assert_eq!(
+                    details.get("cleanup_error").and_then(Value::as_str),
+                    cleanup_error.as_deref()
+                );
+                assert_eq!(out.get("left_running"), details.get("left_running"));
+                assert_eq!(out.get("cleanup_error"), details.get("cleanup_error"));
+            }
+        }
+    }
 
     #[test]
     fn bounded_capture_keeps_head_and_tail_and_counts_every_byte() -> TestResult {

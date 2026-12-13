@@ -1,4 +1,5 @@
 use crate::{
+    backup::{BackupFormat, create_backup},
     fsutil::install_file_no_replace,
     handler_error::{HandlerError, HandlerResult, require_str},
     policy::Policy,
@@ -18,7 +19,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -51,13 +52,6 @@ const SYSTEMD_UNIT_SUFFIXES: &[&str] = &[
     "scope",
 ];
 const SYSTEMD_UNSUPPORTED_MESSAGE: &str = "validator_preset=systemd verifies unit files (.service, .socket, .timer and the other unit types) with systemd-analyze, which cannot check a drop-in or other file on its own. Nothing was changed. Apply the edit without the validator, then run systemctl daemon-reload and check the unit with systemctl cat and systemctl show.";
-
-fn now_stamp() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}-{:06}", now.as_secs(), now.subsec_micros())
-}
 
 fn validate_secret_payload(payload: &Map<String, Value>) -> Result<(), HandlerError> {
     let secret = payload
@@ -474,22 +468,6 @@ fn process_error_tail(captured: &crate::process_output::CapturedOutput) -> Strin
     .join(" / ")
 }
 
-/// Preserve cleanup and still-running metadata for every bounded subprocess
-/// timeout, whether validating, installing, or atomically committing a file.
-fn process_timeout_details(
-    captured: &crate::process_output::TimedOutOutput,
-    cleanup_error: Option<String>,
-) -> Map<String, Value> {
-    let mut details = Map::new();
-    if captured.left_running {
-        details.insert("left_running".into(), Value::Bool(true));
-    }
-    if let Some(cleanup_error) = cleanup_error {
-        details.insert("cleanup_error".into(), Value::String(cleanup_error));
-    }
-    details
-}
-
 async fn execute_validator(policy: &Policy, argv: &[String]) -> Result<(), HandlerError> {
     let outcome = process_runner::run_argv_with_limits(
         policy,
@@ -535,7 +513,7 @@ async fn execute_validator(policy: &Policy, argv: &[String]) -> Result<(), Handl
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "validation_timeout",
                 format!("validator exceeded {} seconds", VALIDATOR_TIMEOUT.as_secs()),
@@ -615,21 +593,6 @@ fn unified_diff(old: &str, new: &str, path: &Path) -> String {
         }
     }
     out
-}
-
-fn backup_path(target: &Path, backup_dir: Option<&str>) -> PathBuf {
-    let base = backup_dir.map_or_else(
-        || target.parent().unwrap_or_else(|| Path::new(".")).to_owned(),
-        PathBuf::from,
-    );
-    base.join(format!(
-        "{}.bak.{}",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        now_stamp()
-    ))
 }
 
 #[cfg(unix)]
@@ -973,7 +936,7 @@ async fn run_sudo_edit_step(
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "write_failed",
                 format!(
@@ -1073,7 +1036,7 @@ async fn run_sudo_commit_new(
             cleanup_error,
             ..
         } => {
-            let details = process_timeout_details(&captured, cleanup_error);
+            let details = crate::process_output::timeout_cleanup_details(&captured, cleanup_error);
             Err(HandlerError::with_details(
                 "write_failed",
                 "sudo atomic create timed out",
@@ -1296,18 +1259,11 @@ async fn apply_edit(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let backup = if target.existed && !secret && !no_backup {
-        let backup = backup_path(
-            &target.path,
-            payload.get("backup_dir").and_then(Value::as_str),
-        );
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| HandlerError::new("backup_failed", e.to_string()))?;
-        }
-        fs::copy(&target.path, &backup).map_err(|e| {
-            HandlerError::new("backup_failed", format!("failed creating backup: {e}"))
-        })?;
-        Some(backup)
+        let directory = payload
+            .get("backup_dir")
+            .and_then(Value::as_str)
+            .map(Path::new);
+        Some(create_backup(&target.path, directory, BackupFormat::Entry)?)
     } else {
         None
     };
@@ -1501,6 +1457,35 @@ mod tests {
             }],
             ..Policy::default()
         }
+    }
+
+    #[tokio::test]
+    async fn regular_edit_publishes_recognized_recovery_copy_in_requested_directory() -> TestResult
+    {
+        let root = tempdir().test_value()?;
+        let target = root.path().join("target.txt");
+        let backups = root.path().join("recovery");
+        fs::write(&target, b"old").test_value()?;
+        let result = edit(
+            &policy(root.path()),
+            &Map::from_iter([
+                ("path".into(), Value::String(target.display().to_string())),
+                ("mode".into(), Value::String("write".into())),
+                ("new_text".into(), Value::String("new".into())),
+                (
+                    "backup_dir".into(),
+                    Value::String(backups.display().to_string()),
+                ),
+            ]),
+        )
+        .await
+        .test_value()?;
+        let backup = PathBuf::from(result["backup"].as_str().test_value()?);
+        assert!(backup.starts_with(&backups));
+        assert!(crate::backup::is_own_backup(&backup));
+        assert_eq!(fs::read(&backup).test_value()?, b"old");
+        assert_eq!(fs::read(&target).test_value()?, b"new");
+        Ok(())
     }
 
     #[cfg(unix)]
