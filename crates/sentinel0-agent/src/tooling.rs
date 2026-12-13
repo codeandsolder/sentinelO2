@@ -155,13 +155,13 @@ impl Tooling {
         &self,
         argv: &'a [String],
     ) -> Result<std::borrow::Cow<'a, [String]>, HandlerError> {
-        let Some((program, args)) = argv.split_first() else {
+        let Some((program, arguments)) = argv.split_first() else {
             return Ok(std::borrow::Cow::Borrowed(argv));
         };
         let Some(flag) = self.unattended_flag(program)? else {
             return Ok(std::borrow::Cow::Borrowed(argv));
         };
-        if args
+        if arguments
             .first()
             .is_some_and(|arg| arg == flag || (flag == "-n" && arg == "--non-interactive"))
         {
@@ -170,7 +170,7 @@ impl Tooling {
         let mut result = Vec::with_capacity(argv.len() + 1);
         result.push(program.clone());
         result.push(flag.into());
-        result.extend_from_slice(args);
+        result.extend_from_slice(arguments);
         Ok(std::borrow::Cow::Owned(result))
     }
 
