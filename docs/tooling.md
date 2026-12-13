@@ -23,6 +23,10 @@ tooling:
 
 Host-wide installation layout is intentionally outside this repository: SentinelO2 consumes configured/global tools but does not rearrange machine Rust, uv, sccache, or filesystem mounts.
 
+## Unattended privilege escalation
+
+The agent never requests an interactive sudo password for its own operations. Native Unix sudo invocations use `-n`, and native systemctl invocations use `--no-ask-password`. Direct shell invocations of these helpers are made noninteractive as well; the leading no-prompt option is transparent to the exec allowlist, so an authorization such as `sudo cat` covers both `sudo cat ...` and `sudo -n cat ...`, without authorizing unrelated commands or target users. A missing command-specific sudoers grant causes the operation to fail immediately rather than opening an authentication dialog. Windows sudo/UAC is not supported by the unattended agent. Arbitrary scripts and subprocesses remain responsible for their own noninteractive behavior; use the structured `sudo=true` option rather than prompting inside a script.
+
 ## Python script runtime and SSH targets
 
 Python `script_run` stages a small `sentinelx_runtime.py` module beside the ephemeral script. It is versioned with the agent and disappears with the script workdir, so callers do not need to install or manage a helper package.
