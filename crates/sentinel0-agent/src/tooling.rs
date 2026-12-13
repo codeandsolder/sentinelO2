@@ -121,6 +121,82 @@ impl Tooling {
         })
     }
 
+    pub(crate) fn unattended_flag(
+        &self,
+        program: &str,
+    ) -> Result<Option<&'static str>, HandlerError> {
+        let name = Path::new(program)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(program);
+        let configured_as = |tool: &str| {
+            self.executables
+                .get(tool)
+                .is_some_and(|path| path == Path::new(program))
+        };
+        if name.eq_ignore_ascii_case("sudo.exe")
+            || (cfg!(windows) && (name.eq_ignore_ascii_case("sudo") || configured_as("sudo")))
+        {
+            return Err(HandlerError::new(
+                "interactive_elevation_not_supported",
+                "SentinelO2 cannot prompt for Windows administrator elevation; ask the host owner to run the command in an elevated session.",
+            ));
+        }
+        if cfg!(unix) && (name == "sudo" || configured_as("sudo")) {
+            return Ok(Some("-n"));
+        }
+        if cfg!(unix) && (name == "systemctl" || configured_as("systemctl")) {
+            return Ok(Some("--no-ask-password"));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn unattended_argv<'a>(
+        &self,
+        argv: &'a [String],
+    ) -> Result<std::borrow::Cow<'a, [String]>, HandlerError> {
+        let Some((program, arguments)) = argv.split_first() else {
+            return Ok(std::borrow::Cow::Borrowed(argv));
+        };
+        let Some(flag) = self.unattended_flag(program)? else {
+            return Ok(std::borrow::Cow::Borrowed(argv));
+        };
+        if arguments
+            .first()
+            .is_some_and(|arg| arg == flag || (flag == "-n" && arg == "--non-interactive"))
+        {
+            return Ok(std::borrow::Cow::Borrowed(argv));
+        }
+        let mut result = Vec::with_capacity(argv.len() + 1);
+        result.push(program.clone());
+        result.push(flag.into());
+        result.extend_from_slice(arguments);
+        Ok(std::borrow::Cow::Owned(result))
+    }
+
+    // Only the leading no-prompt flag is transparent to the allowlist. Other
+    // options (including -u, -g, -A, and command arguments) remain significant.
+    pub(crate) fn without_unattended_flag<'a>(
+        &self,
+        command: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        let Some((program, rest)) = command.split_once(char::is_whitespace) else {
+            return command.into();
+        };
+        let Ok(Some(flag)) = self.unattended_flag(program) else {
+            return command.into();
+        };
+        let rest = rest.trim_start();
+        let (first, remaining) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if first != flag && !(flag == "-n" && first == "--non-interactive") {
+            return command.into();
+        }
+        if remaining.is_empty() {
+            return program.into();
+        }
+        format!("{program} {}", remaining.trim_start()).into()
+    }
+
     pub(crate) fn shell_python_violation(
         &self,
         command: &str,
