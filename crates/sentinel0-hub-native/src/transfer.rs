@@ -6,12 +6,13 @@ use axum::{
 };
 pub use sentinel0_hub_core::TransferFileRequest;
 use sentinel0_hub_core::{
-    ExportChunkResult, TransferChunkAck, TransferFailure, TransferSide, execute_transfer,
-    export_chunk_payload, hex_transfer_id, parse_export_chunk_result, parse_transfer_chunk_ack,
+    ExportChunkResult, TRANSFER_DEADLINE, TransferChunkAck, TransferFailure, TransferSide,
+    TransferWait, execute_transfer, export_chunk_payload, finish_transfer_wait, hex_transfer_id,
+    parse_export_chunk_result, parse_transfer_chunk_ack,
 };
 use sentinel0_proto::{Message, Op, decode_binary_frame};
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, future::Future};
 use tokio::sync::oneshot;
 use tracing::warn;
 use uuid::Uuid;
@@ -47,22 +48,7 @@ async fn transfer_file(
 
     let (source, destination) = {
         let sessions = state.hub.sessions.read().await;
-        let source = sessions.get(&route.source).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "source host has no active agent session",
-            )
-        })?;
-        let destination = sessions.get(&route.destination).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "destination host has no active agent session",
-            )
-        })?;
-        drop(sessions);
-        (source, destination)
+        route.connections(|host| sessions.get(host).cloned())?
     };
 
     let transfer_id = Uuid::now_v7().simple().to_string();
@@ -127,24 +113,14 @@ async fn receive_source_chunk(
         }
     };
 
-    let binary = match tokio::time::timeout(Duration::from_secs(65), binary_rx).await {
-        Ok(Ok(binary)) => binary,
-        Ok(Err(_)) => {
-            return Err(TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "source binary transfer channel closed",
-            ));
-        }
-        Err(_) => {
+    let binary = wait_for_reply(
+        binary_rx,
+        async {
             state.hub.transfer_binary_waiters.lock().await.remove(&key);
-            return Err(TransferFailure::new(
-                504,
-                "timeout",
-                "source binary chunk deadline exceeded",
-            ));
-        }
-    };
+        },
+        TransferWait::SourceBinary,
+    )
+    .await?;
     Ok((binary, chunk))
 }
 
@@ -181,25 +157,27 @@ async fn forward_destination_chunk(
             "destination agent disconnected while forwarding chunk",
         ));
     }
-    let ack = match tokio::time::timeout(Duration::from_secs(65), ack_rx).await {
-        Ok(Ok(ack)) => ack,
-        Ok(Err(_)) => {
-            return Err(TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "destination transfer acknowledgement channel closed",
-            ));
-        }
-        Err(_) => {
+    wait_for_reply(
+        ack_rx,
+        async {
             state.hub.transfer_ack_waiters.lock().await.remove(&key);
-            return Err(TransferFailure::new(
-                504,
-                "timeout",
-                "destination transfer acknowledgement deadline exceeded",
-            ));
-        }
-    };
-    Ok(ack)
+        },
+        TransferWait::DestinationAck,
+    )
+    .await
+}
+
+async fn wait_for_reply<T>(
+    receiver: oneshot::Receiver<T>,
+    remove_waiter: impl Future<Output = ()>,
+    kind: TransferWait,
+) -> Result<T, TransferFailure> {
+    finish_transfer_wait(
+        async { tokio::time::timeout(TRANSFER_DEADLINE, receiver).await.ok() },
+        remove_waiter,
+        kind,
+    )
+    .await
 }
 
 async fn internal_request(
@@ -241,22 +219,14 @@ async fn internal_request(
             "agent disconnected while dispatching transfer operation",
         ));
     }
-    match tokio::time::timeout(Duration::from_secs(65), rx).await {
-        Ok(Ok(message)) => Ok(message),
-        Ok(Err(_)) => Err(TransferFailure::new(
-            502,
-            "agent_disconnected",
-            "agent response channel closed",
-        )),
-        Err(_) => {
+    wait_for_reply(
+        rx,
+        async {
             state.hub.pending.lock().await.remove(&request_id);
-            Err(TransferFailure::new(
-                504,
-                "timeout",
-                "agent transfer operation deadline exceeded",
-            ))
-        }
-    }
+        },
+        TransferWait::AgentResponse,
+    )
+    .await
 }
 
 pub async fn handle_binary_frame(state: &AppState, host_id: &str, raw: Vec<u8>) {

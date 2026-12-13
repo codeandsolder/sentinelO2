@@ -4,10 +4,11 @@ use crate::{HostRegistry, HostResolutionError};
 use sentinel0_proto::{Message, Op, ResponseError, TRANSFER_CHUNK_BYTES, decode_binary_frame};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write as _, future::Future};
+use std::{collections::BTreeMap, fmt::Write as _, future::Future, time::Duration};
 use thiserror::Error;
 
 pub const HUB_TRANSFER_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(65);
 pub const TRANSFER_CHUNK_ACK_EVENT: &str = "transfer_chunk_ack";
 
 /// A request to transfer a regular file between two enrolled hosts.
@@ -30,6 +31,33 @@ pub struct TransferFileRequest {
 pub struct TransferRoute {
     pub source: String,
     pub destination: String,
+}
+
+impl TransferRoute {
+    /// Resolve live runtime connections for the selected route.
+    ///
+    /// # Errors
+    /// Returns an error if either connection is no longer available.
+    pub fn connections<T>(
+        &self,
+        lookup: impl Fn(&str) -> Option<T>,
+    ) -> Result<(T, T), TransferFailure> {
+        let source = lookup(&self.source).ok_or_else(|| {
+            TransferFailure::new(
+                502,
+                "agent_disconnected",
+                "source host has no active agent connection",
+            )
+        })?;
+        let destination = lookup(&self.destination).ok_or_else(|| {
+            TransferFailure::new(
+                502,
+                "agent_disconnected",
+                "destination host has no active agent connection",
+            )
+        })?;
+        Ok((source, destination))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -133,6 +161,51 @@ fn resolve_host(registry: &HostRegistry, selector: &str) -> Result<String, Trans
             };
             TransferFailure::new(status, code, error.to_string())
         })
+}
+
+/// The correlated response awaited by a runtime adapter.
+#[derive(Clone, Copy)]
+pub enum TransferWait {
+    SourceBinary,
+    DestinationAck,
+    AgentResponse,
+}
+
+impl TransferWait {
+    const fn closed(self) -> &'static str {
+        match self {
+            Self::SourceBinary => "source binary transfer channel closed",
+            Self::DestinationAck => "destination transfer acknowledgement channel closed",
+            Self::AgentResponse => "agent response channel closed",
+        }
+    }
+
+    const fn deadline(self) -> &'static str {
+        match self {
+            Self::SourceBinary => "source binary chunk deadline exceeded",
+            Self::DestinationAck => "destination transfer acknowledgement deadline exceeded",
+            Self::AgentResponse => "agent transfer operation deadline exceeded",
+        }
+    }
+}
+
+/// Interpret a runtime's correlated receive result, removing abandoned
+/// waiters on both timeout and channel closure.
+///
+/// # Errors
+/// Returns the transfer's disconnected or timeout error when no reply arrives.
+pub async fn finish_transfer_wait<T, E>(
+    wait: impl Future<Output = Option<Result<T, E>>>,
+    remove_waiter: impl Future<Output = ()>,
+    kind: TransferWait,
+) -> Result<T, TransferFailure> {
+    let failure = match wait.await {
+        Some(Ok(reply)) => return Ok(reply),
+        Some(Err(_)) => TransferFailure::new(502, "agent_disconnected", kind.closed()),
+        None => TransferFailure::new(504, "timeout", kind.deadline()),
+    };
+    remove_waiter.await;
+    Err(failure)
 }
 
 #[derive(Clone, Copy)]

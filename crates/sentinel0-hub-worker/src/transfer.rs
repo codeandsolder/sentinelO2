@@ -5,12 +5,13 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 pub use sentinel0_hub_core::TransferFileRequest;
 use sentinel0_hub_core::{
-    ExportChunkResult, TransferChunkAck, TransferFailure, TransferSide, execute_transfer,
-    export_chunk_payload, hex_transfer_id, parse_export_chunk_result, parse_transfer_chunk_ack,
+    ExportChunkResult, TRANSFER_DEADLINE, TransferChunkAck, TransferFailure, TransferSide,
+    TransferWait, execute_transfer, export_chunk_payload, finish_transfer_wait, hex_transfer_id,
+    parse_export_chunk_result, parse_transfer_chunk_ack,
 };
 use sentinel0_proto::{Message, Op, decode_binary_frame};
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, future::Future};
 use worker::{Delay, Response, Result, WebSocket, console_warn};
 
 pub type TransferChunkKey = (String, String, u32);
@@ -38,20 +39,7 @@ impl TenantHub {
             TransferFailure::new(503, "hub_state_unavailable", error.to_string())
         })?;
         let route = request.resolve_route(&registry)?;
-        let source = live.get(&route.source).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "source host has no active agent socket",
-            )
-        })?;
-        let destination = live.get(&route.destination).cloned().ok_or_else(|| {
-            TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "destination host has no active agent socket",
-            )
-        })?;
+        let (source, destination) = route.connections(|host| live.get(host).cloned())?;
 
         let transfer_id = format!(
             "{:016x}{:016x}",
@@ -131,24 +119,14 @@ impl TenantHub {
                 return Err(TransferFailure::protocol(error));
             }
         };
-        let binary = match select(binary_rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(binary), _)) => binary,
-            Either::Left((Err(_), _)) => {
-                return Err(TransferFailure::new(
-                    502,
-                    "agent_disconnected",
-                    "source binary transfer channel closed",
-                ));
-            }
-            Either::Right(((), _)) => {
+        let binary = wait_for_reply(
+            binary_rx,
+            async {
                 self.transfer_binary_waiters.borrow_mut().remove(&key);
-                return Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "source binary chunk deadline exceeded",
-                ));
-            }
-        };
+            },
+            TransferWait::SourceBinary,
+        )
+        .await?;
         Ok((binary, chunk))
     }
 
@@ -177,25 +155,14 @@ impl TenantHub {
                 format!("destination send failed: {error}"),
             ));
         }
-        let ack = match select(ack_rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(ack), _)) => ack,
-            Either::Left((Err(_), _)) => {
-                return Err(TransferFailure::new(
-                    502,
-                    "agent_disconnected",
-                    "destination transfer acknowledgement channel closed",
-                ));
-            }
-            Either::Right(((), _)) => {
+        wait_for_reply(
+            ack_rx,
+            async {
                 self.transfer_ack_waiters.borrow_mut().remove(&key);
-                return Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "destination transfer acknowledgement deadline exceeded",
-                ));
-            }
-        };
-        Ok(ack)
+            },
+            TransferWait::DestinationAck,
+        )
+        .await
     }
 
     async fn transfer_internal_request(
@@ -241,22 +208,14 @@ impl TenantHub {
                 format!("agent send failed: {error}"),
             ));
         }
-        match select(rx, Delay::from(Duration::from_secs(65))).await {
-            Either::Left((Ok(message), _)) => Ok(message),
-            Either::Left((Err(_), _)) => Err(TransferFailure::new(
-                502,
-                "agent_disconnected",
-                "agent response channel closed",
-            )),
-            Either::Right(((), _)) => {
+        wait_for_reply(
+            rx,
+            async {
                 self.pending.borrow_mut().remove(&request_id);
-                Err(TransferFailure::new(
-                    504,
-                    "timeout",
-                    "agent transfer operation deadline exceeded",
-                ))
-            }
-        }
+            },
+            TransferWait::AgentResponse,
+        )
+        .await
     }
 
     pub(super) fn handle_transfer_binary(&self, host_id: &str, raw: Vec<u8>) {
@@ -305,4 +264,22 @@ impl TenantHub {
         *counter = counter.wrapping_add(1);
         *counter
     }
+}
+
+async fn wait_for_reply<T>(
+    receiver: oneshot::Receiver<T>,
+    remove_waiter: impl Future<Output = ()>,
+    kind: TransferWait,
+) -> std::result::Result<T, TransferFailure> {
+    finish_transfer_wait(
+        async {
+            match select(receiver, Delay::from(TRANSFER_DEADLINE)).await {
+                Either::Left((reply, _)) => Some(reply),
+                Either::Right(((), _)) => None,
+            }
+        },
+        remove_waiter,
+        kind,
+    )
+    .await
 }
