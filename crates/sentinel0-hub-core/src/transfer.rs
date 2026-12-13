@@ -96,11 +96,14 @@ impl TransferFailure {
     }
 
     fn ack(error: TransferAckError) -> Self {
-        let code = match error {
-            TransferAckError::Rejected(_) => "destination_chunk_rejected",
-            TransferAckError::IncorrectBytes { .. } => "transfer_protocol_error",
-        };
-        Self::new(502, code, error.to_string())
+        match error {
+            TransferAckError::Rejected(message) => {
+                Self::new(502, "destination_chunk_rejected", message)
+            }
+            other @ TransferAckError::IncorrectBytes { .. } => {
+                Self::new(502, "transfer_protocol_error", other.to_string())
+            }
+        }
     }
 }
 
